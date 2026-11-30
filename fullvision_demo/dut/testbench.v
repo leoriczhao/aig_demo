@@ -99,6 +99,9 @@ module testbench;
         #1000;
 
         $display("Simulation finished");
+`ifdef TRACE_SIGNAL_LIST
+        $trace_finish;
+`endif
         $finish;
     end
 
@@ -113,7 +116,10 @@ module testbench;
     end
 
     // VPI Trace初始化 (由VPI插件提供)
-    // 在实际运行时，VPI会通过系统任务采集信号
-    // $trace_init("signal_list.txt", "testbench.dut.clk", "output/traces/trace.txt");
+`ifdef TRACE_SIGNAL_LIST
+    initial begin
+        $trace_init(`TRACE_SIGNAL_LIST, "testbench.dut.clk", `TRACE_OUTPUT_FILE);
+    end
+`endif
 
 endmodule

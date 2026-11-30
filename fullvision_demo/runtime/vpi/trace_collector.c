@@ -39,6 +39,7 @@ static FILE* trace_file = NULL;
 static PLI_INT64 current_time = 0;
 static int last_clk_value = 0;
 static int initialized = 0;
+static int pending_ro_sample = 0;
 
 /**
  * 从配置文件加载需要采集的信号列表
@@ -107,11 +108,55 @@ static void sample_signals(void) {
 }
 
 /**
+ * 在当前时间步的 ReadOnlySynch 阶段采样（NBA 和组合逻辑传播均已稳定，与 VCD 对齐）
+ */
+static PLI_INT32 readonly_synch_callback(p_cb_data cb_data) {
+    (void)cb_data;
+    pending_ro_sample = 0;
+
+    if (!trace_file) return 0;
+
+    s_vpi_time time_s;
+    time_s.type = vpiSimTime;
+    vpi_get_time(NULL, &time_s);
+    current_time = ((PLI_INT64)time_s.high << 32) | time_s.low;
+
+    sample_signals();
+    return 0;
+}
+
+/**
+ * 预约在当前时间步末尾 (cbReadOnlySynch) 采样一次
+ */
+static void schedule_readonly_sample(void) {
+    if (pending_ro_sample || !trace_file) return;
+
+    s_cb_data cb_data;
+    s_vpi_time time_s;
+
+    time_s.type = vpiSimTime;
+    time_s.high = 0;
+    time_s.low = 0;
+
+    cb_data.reason = cbReadOnlySynch;
+    cb_data.cb_rtn = readonly_synch_callback;
+    cb_data.obj = NULL;
+    cb_data.time = &time_s;
+    cb_data.value = NULL;
+    cb_data.user_data = NULL;
+
+    if (vpi_register_cb(&cb_data) != NULL) {
+        pending_ro_sample = 1;
+    } else {
+        vpi_printf("WARNING: Failed to register cbReadOnlySynch, sampling immediately\n");
+        sample_signals();
+    }
+}
+
+/**
  * 时钟变化回调
  */
 static PLI_INT32 clock_callback(p_cb_data cb_data) {
-    (void)cb_data;
-
     /* 获取当前仿真时间 */
     s_vpi_time time_s;
     time_s.type = vpiSimTime;
@@ -123,9 +168,9 @@ static PLI_INT32 clock_callback(p_cb_data cb_data) {
     clk_value.format = vpiIntVal;
     vpi_get_value(cb_data->obj, &clk_value);
 
-    /* 检测上升沿 */
+    /* 检测上升沿：预约在 ReadOnlySynch 阶段采样，等待寄存器 NBA 更新完成 */
     if (clk_value.value.integer == 1 && last_clk_value == 0) {
-        sample_signals();
+        schedule_readonly_sample();
     }
 
     last_clk_value = clk_value.value.integer;
@@ -251,12 +296,13 @@ static PLI_INT32 trace_init_calltf(PLI_BYTE8* user_data) {
     }
 
     initialized = 1;
+    pending_ro_sample = 0;
     vpi_printf("Trace collection initialized\n");
 
-    /* 立即采集初始状态 (t=0) */
+    /* 预约在 t=0 末尾 (cbReadOnlySynch) 采集初始稳定状态 */
     current_time = 0;
-    sample_signals();
-    vpi_printf("Sampled initial state at t=0\n");
+    schedule_readonly_sample();
+    vpi_printf("Scheduled initial state sampling at t=0 (cbReadOnlySynch)\n");
 
     return 0;
 }

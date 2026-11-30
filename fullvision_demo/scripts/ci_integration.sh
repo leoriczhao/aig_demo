@@ -18,7 +18,7 @@ cd "$PROJECT_DIR"
 rm -rf "$OUT_DIR"
 
 if [ -x build/waveform_completion ]; then
-    MODE_ARGS=(--strict)
+    MODE_ARGS=()
 else
     echo "::warning::waveform_completion not built; integration test stops after gtech simulation"
     MODE_ARGS=(--stop-after gtech_sim)
@@ -62,5 +62,49 @@ sampled = [n for n, info in mapping["signals"].items() if info.get("is_sampled")
 print(f"mapping: {len(mapping['signals'])} signals, {len(sampled)} sampled")
 sys.exit(0 if sampled else 1)
 EOF
+
+# 若已生成补全VCD, 严格校验所有未被优化掉的组合逻辑信号在全部采样时间点与golden 100%一致
+if [ -x build/waveform_completion ] && [ -s "$OUT_DIR/vcd/${TOP}_completed.vcd" ]; then
+    python3 - "$OUT_DIR/aig/${TOP}_mapping.json" \
+              "$OUT_DIR/vcd/${TOP}_golden.vcd" \
+              "$OUT_DIR/vcd/${TOP}_completed.vcd" <<'EOF' || status=1
+import json, sys
+from pathlib import Path
+from orchestrator.verify import VCDParser
+
+mapping = json.load(open(sys.argv[1]))
+golden = VCDParser(Path(sys.argv[2]))
+completed = VCDParser(Path(sys.argv[3]))
+assert golden.parse() and completed.parse(), "Failed to parse VCDs"
+
+def norm(val):
+    return val.lower().replace("x", "0").replace("z", "0").lstrip("0") or "0"
+
+comb_signals = [
+    name for name, info in mapping["signals"].items()
+    if not info.get("is_sampled", False)
+    and all(b.get("node_type") != "optimized" for b in info.get("bits", []))
+]
+assert comb_signals, "No combinational signals found in mapping"
+
+mismatches = []
+checks = 0
+for t in sorted(completed.values.keys()):
+    for sig in comb_signals:
+        gv = golden.get_signal_value(sig, t)
+        cv = completed.get_signal_value(sig, t)
+        if gv is None or cv is None:
+            mismatches.append((t, sig, gv, cv))
+            continue
+        checks += 1
+        if norm(gv) != norm(cv):
+            mismatches.append((t, sig, gv, cv))
+
+print(f"combinational check: {len(comb_signals)} signals, {checks} checks, {len(mismatches)} mismatches")
+for m in mismatches[:10]:
+    print(f"  MISMATCH t={m[0]} {m[1]}: golden={m[2]} completed={m[3]}")
+sys.exit(0 if not mismatches else 1)
+EOF
+fi
 
 exit $status

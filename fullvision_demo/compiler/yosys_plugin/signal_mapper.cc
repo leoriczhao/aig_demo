@@ -16,9 +16,9 @@
 USING_YOSYS_NAMESPACE
 PRIVATE_NAMESPACE_BEGIN
 
-// 全局变量：存储RTL信号名（在综合变换前记录）
+// 全局变量：综合前记录的原始RTL信号名与位索引（仅存值，不存Wire*指针，避免opt删除wire后悬空）
 namespace RecordRtlSignals {
-    dict<SigBit, std::string> saved_names;
+    dict<std::string, std::vector<int>> saved_signals;
 }
 
 // 信号映射器
@@ -55,11 +55,7 @@ public:
         if (rtl_names.count(bit))
             return rtl_names.at(bit);
 
-        // 2. 检查saved_names
-        if (RecordRtlSignals::saved_names.count(bit))
-            return RecordRtlSignals::saved_names.at(bit);
-
-        // 3. 检查公共wire
+        // 2. 检查公共wire
         for (auto wire : module->wires()) {
             if (wire->name[0] != '\\')
                 continue;
@@ -110,7 +106,7 @@ public:
                     if (wire->width == 1) {
                         rtl_names[bit] = base_name;
                     } else {
-                        rtl_names[bit] = base_name + "[" + std::to_string(i) + "]";
+                        rtl_names[bit] = base_name + "[" + std::to_string(wire->start_offset + i) + "]";
                     }
                 }
             }
@@ -282,44 +278,23 @@ public:
             }
         }
 
-        // 2. 检查saved_names中的信号（综合前记录的）
-        for (auto &it : RecordRtlSignals::saved_names) {
-            SigBit saved_bit = it.first;
-            std::string full_name = it.second;
+        // 2. 补充综合前记录但已被优化移除的信号（直接标记为optimized，不解引用旧Wire*指针）
+        for (auto &it : RecordRtlSignals::saved_signals) {
+            const std::string &base_name = it.first;
+            const std::vector<int> &saved_bits = it.second;
 
-            // 解析信号名和bit索引
-            std::string base_name = full_name;
-            int bit_idx = 0;
-            size_t bracket = full_name.find('[');
-            if (bracket != std::string::npos) {
-                base_name = full_name.substr(0, bracket);
-                bit_idx = std::stoi(full_name.substr(bracket + 1));
-            }
-
-            // 如果这个信号还没有被记录，添加它
-            bool already_recorded = false;
-            if (all_signals.count(base_name)) {
-                for (auto &entry : all_signals[base_name]) {
-                    if (std::get<0>(entry) == bit_idx) {
-                        already_recorded = true;
-                        break;
+            for (int bit_idx : saved_bits) {
+                bool already_recorded = false;
+                if (all_signals.count(base_name)) {
+                    for (auto &entry : all_signals[base_name]) {
+                        if (std::get<0>(entry) == bit_idx) {
+                            already_recorded = true;
+                            break;
+                        }
                     }
                 }
-            }
 
-            if (!already_recorded) {
-                // 尝试在当前设计中找到这个信号
-                SigBit current_bit = sigmap(saved_bit);
-                if (aig_map.count(current_bit)) {
-                    int aig_lit = aig_map[current_bit];
-                    int aig_node = aig_lit / 2;
-                    bool inverted = (aig_lit % 2) == 1;
-                    std::string node_type = get_aig_node_type(aig_lit);
-
-                    all_signals[base_name].push_back(
-                        std::make_tuple(bit_idx, aig_node, inverted, node_type));
-                } else {
-                    // 信号被优化掉了
+                if (!already_recorded) {
                     all_signals[base_name].push_back(
                         std::make_tuple(bit_idx, -1, false, "optimized"));
                 }
@@ -522,11 +497,7 @@ public:
         if (rtl_names.count(bit)) {
             return rtl_names[bit];
         }
-        // 2. 检查saved_names
-        if (RecordRtlSignals::saved_names.count(bit)) {
-            return RecordRtlSignals::saved_names[bit];
-        }
-        // 3. 尝试从wire获取
+        // 2. 尝试从wire获取
         for (auto wire : module->wires()) {
             if (wire->name[0] != '\\')
                 continue;
@@ -564,25 +535,25 @@ struct RecordRtlSignalsPass : public Pass {
         log_header(design, "Executing RECORD_RTL_SIGNALS pass.\n");
         extra_args(args, 1, design);
 
+        RecordRtlSignals::saved_signals.clear();
+
         for (auto module : design->selected_modules()) {
-            SigMap sigmap(module);
+            size_t total_bits = 0;
 
             for (auto wire : module->wires()) {
                 if (wire->name[0] == '\\') {
                     std::string base_name = wire->name.str().substr(1);
+                    auto &bits = RecordRtlSignals::saved_signals[base_name];
+                    bits.clear();
                     for (int i = 0; i < wire->width; i++) {
-                        SigBit bit = sigmap(SigBit(wire, i));
-                        if (wire->width == 1) {
-                            RecordRtlSignals::saved_names[bit] = base_name;
-                        } else {
-                            RecordRtlSignals::saved_names[bit] = base_name + "[" + std::to_string(wire->start_offset + i) + "]";
-                        }
+                        bits.push_back(wire->start_offset + i);
+                        total_bits++;
                     }
                 }
             }
 
-            log("Recorded %zu RTL signal names from module %s\n",
-                RecordRtlSignals::saved_names.size(), log_id(module));
+            log("Recorded %zu RTL signals (%zu bits) from module %s\n",
+                RecordRtlSignals::saved_signals.size(), total_bits, log_id(module));
         }
     }
 } RecordRtlSignalsPass;
@@ -613,7 +584,6 @@ struct WriteSignalMapPass : public Pass {
         for (auto module : design->selected_modules()) {
             SignalMapper mapper(module);
 
-            mapper.rtl_names = RecordRtlSignals::saved_names;
             mapper.record_rtl_names();
             mapper.build_aig();
             mapper.export_json(json_filename);

@@ -23,6 +23,7 @@ FetchContent_Declare(
     json
     GIT_REPOSITORY https://github.com/nlohmann/json.git
     GIT_TAG v3.11.2
+    GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(json)
 
@@ -37,6 +38,10 @@ add_executable(waveform_completion
 
 target_include_directories(waveform_completion PRIVATE
     waveform_completion/include
+)
+
+target_compile_definitions(waveform_completion PRIVATE
+    FMT_HEADER_ONLY
 )
 
 target_link_libraries(waveform_completion PRIVATE

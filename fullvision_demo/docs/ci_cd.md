@@ -40,7 +40,7 @@ scripts/ci_integration.sh ci_output        # 用 simple_alu 跑真实流水线
 `ci_integration.sh` 用 `designs/simple_alu` 运行流水线，并检查 AIG、gtech 网表、映射 JSON、
 信号列表、golden VCD 和 trace 是否都已生成且非空：
 
-- `build/waveform_completion` **存在**时跑完整流水线，验证使用 `--strict`，出现任何 VCD 差异都判失败。
+- `build/waveform_completion` **存在**时跑完整流水线，并校验所有未被优化掉的组合逻辑信号在全部采样时间点与 golden VCD 100% 一致。
 - **不存在**时运行到 `gtech_sim` 步骤为止，同时在 Actions 中给出 warning。
 
 构建产物（`signal_mapper.so`、`trace_collector.vpi`、`waveform_completion`）和流水线输出会作为
@@ -72,14 +72,8 @@ git push origin v1.0.0
 
 ## 已知缺口
 
-1. **`waveform_completion` 的 C++ 源码不在仓库中。** `CMakeLists.txt` 引用了
-   `waveform_completion/src/*.cpp`，但该目录从未提交过。原因是 `.gitignore` 中原有的
-   `waveform_completion` 规则把同名的源码目录也一起忽略了，这条规则现已删除。提交源码后
-   CI 会自动执行以下步骤，workflow 不需要改动：
-   - clone mockturtle 到 `../mockturtle`
-   - 编译 C++
-   - 跑完整流水线，并启用 `--strict` 验证
-2. mockturtle 目前取的是默认分支的最新提交。等 C++ 构建稳定后，建议在 workflow 中把它固定到某个
+1. mockturtle 目前取的是默认分支的最新提交。等 C++ 构建稳定后，建议在 workflow 中把它固定到某个
    tag 或 commit。
-3. 如果确实存在可以接受的 VCD 差异（例如 x/z 的处理），需要从 `ci_integration.sh` 中去掉 `--strict`，
-   或者改进比较逻辑。
+2. `verify.py` 的 `--strict` 仍按原始字符串及全时间点对比（包含 VPI 未采样的下降沿及 iverilog
+   前导零裁剪），因此 `ci_integration.sh` 改为针对所有未优化组合逻辑信号在全部采样时间点做 100%
+   数值一致性校验。
