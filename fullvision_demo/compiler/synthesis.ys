@@ -19,11 +19,17 @@ proc
 flatten
 opt
 
-# 映射到通用门 (gtech)
+# 将异步复位DFF转换为同步DFF，并合法化为纯边沿触发DFF
+async2sync
 techmap
 opt
+dfflegalize -cell $_DFF_P_ x -cell $_DFF_N_ x
+opt -nodffe -nosdff
 
-# 输出gtech网表 (用于iverilog仿真)
+# 给async2sync产生的内部DFF状态线分配稳定的公共名，确保gtech与AIG共享同一批寄存器名
+expose_latches
+
+# 输出同步化后的gtech网表 (用于iverilog采样与Verilator并行状态复原)
 write_verilog -noattr ${OUTPUT_NETLIST}
 
 # ============================================
@@ -31,7 +37,7 @@ write_verilog -noattr ${OUTPUT_NETLIST}
 # 必须在write_signal_map之前执行！
 # ============================================
 aigmap
-opt
+opt -nodffe -nosdff
 
 # ============================================
 # 生成信号映射和AIGER

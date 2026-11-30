@@ -159,6 +159,27 @@ class TestWaveformCompletionBinary(unittest.TestCase):
         self.assertEqual(parser.get_signal_value("or_ab", 20), "1")
         self.assertEqual(parser.get_signal_value("bus_out", 20), "011")
 
+        # Verify on-demand --signals filter outputs only requested signals
+        ondemand_vcd = self.tmp / "toy_ondemand.vcd"
+        res2 = subprocess.run(
+            [
+                str(BINARY),
+                "--aig", str(aag_path),
+                "--mapping", str(map_path),
+                "--trace", str(trace_path),
+                "--signals", "or_ab,bus_out",
+                "--output", str(ondemand_vcd),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+        p2 = VCDParser(ondemand_vcd)
+        self.assertTrue(p2.parse())
+        self.assertEqual(set(p2.signal_names.values()), {"or_ab", "bus_out"})
+        self.assertEqual(p2.get_signal_value("or_ab", 10), "1")
+        self.assertEqual(p2.get_signal_value("bus_out", 20), "011")
+
     def test_missing_arguments_returns_nonzero(self):
         res = subprocess.run([str(BINARY)], capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)

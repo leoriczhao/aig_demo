@@ -63,7 +63,11 @@ module testbench;
 
 `ifdef TRACE_SIGNAL_LIST
     initial begin
+`ifdef TRACE_TICK_PERIOD
+        $trace_init(`TRACE_SIGNAL_LIST, "testbench.clk", `TRACE_OUTPUT_FILE, `TRACE_TICK_PERIOD, `TRACE_CHECKPOINT_INTERVAL);
+`else
         $trace_init(`TRACE_SIGNAL_LIST, "testbench.clk", `TRACE_OUTPUT_FILE);
+`endif
     end
 `endif
 
@@ -142,6 +146,9 @@ module testbench;
 
         // 结束
         #50;
+`ifdef TRACE_SIGNAL_LIST
+        $trace_finish;
+`endif
         $finish;
     end
 

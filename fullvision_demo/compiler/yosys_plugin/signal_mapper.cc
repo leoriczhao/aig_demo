@@ -113,6 +113,13 @@ public:
         }
     }
 
+    // 判断是否为门级DFF单元（支持异步/同步/带使能等各类Yosys内部DFF）
+    static bool is_dff_cell(const Cell *cell) {
+        std::string t = cell->type.str();
+        return (t.rfind("\\$_DFF", 0) == 0 || t.rfind("\\$_SDFF", 0) == 0 ||
+                t.rfind("$_DFF", 0) == 0 || t.rfind("$_SDFF", 0) == 0);
+    }
+
     // 构建AIG
     void build_aig() {
         // 1. 收集输入
@@ -129,25 +136,9 @@ public:
             }
         }
 
-        // 2. 收集DFF（支持各种类型）
+        // 2. 收集DFF（支持各种类型，含async2sync后的$_DFF_P_/$_SDFF*）
         for (auto cell : module->cells()) {
-            bool is_dff = (cell->type == ID($_DFF_P_) || cell->type == ID($_DFF_N_) ||
-                cell->type == ID($_DFF_PP0_) || cell->type == ID($_DFF_PP1_) ||
-                cell->type == ID($_DFF_PN0_) || cell->type == ID($_DFF_PN1_) ||
-                cell->type == ID($_DFF_NP0_) || cell->type == ID($_DFF_NP1_) ||
-                cell->type == ID($_DFF_NN0_) || cell->type == ID($_DFF_NN1_) ||
-                cell->type == ID($_DFFE_PP_) || cell->type == ID($_DFFE_PN_) ||
-                cell->type == ID($_DFFE_NP_) || cell->type == ID($_DFFE_NN_) ||
-                cell->type == ID($_DFFE_PP0P_) || cell->type == ID($_DFFE_PP0N_) ||
-                cell->type == ID($_DFFE_PP1P_) || cell->type == ID($_DFFE_PP1N_) ||
-                cell->type == ID($_DFFE_PN0P_) || cell->type == ID($_DFFE_PN0N_) ||
-                cell->type == ID($_DFFE_PN1P_) || cell->type == ID($_DFFE_PN1N_) ||
-                cell->type == ID($_DFFE_NP0P_) || cell->type == ID($_DFFE_NP0N_) ||
-                cell->type == ID($_DFFE_NP1P_) || cell->type == ID($_DFFE_NP1N_) ||
-                cell->type == ID($_DFFE_NN0P_) || cell->type == ID($_DFFE_NN0N_) ||
-                cell->type == ID($_DFFE_NN1P_) || cell->type == ID($_DFFE_NN1N_));
-
-            if (is_dff) {
+            if (is_dff_cell(cell)) {
                 SigBit q_bit = sigmap(cell->getPort(ID::Q)[0]);
                 SigBit d_bit = sigmap(cell->getPort(ID::D)[0]);
 
@@ -335,11 +326,15 @@ public:
 
             // is_sampled: input和latch需要从trace采样
             bool is_sampled = (main_type == "input" || main_type == "latch");
+            bool is_internal_state = (name.rfind("__fv_ff_", 0) == 0);
 
             f << "    \"" << escape_json(name) << "\": {\n";
             f << "      \"width\": " << width << ",\n";
             f << "      \"type\": \"" << main_type << "\",\n";
             f << "      \"is_sampled\": " << (is_sampled ? "true" : "false") << ",\n";
+            if (is_internal_state) {
+                f << "      \"internal_state\": true,\n";
+            }
             f << "      \"bits\": [";
 
             bool first_bit = true;
@@ -557,6 +552,49 @@ struct RecordRtlSignalsPass : public Pass {
         }
     }
 } RecordRtlSignalsPass;
+
+// Yosys Pass: 为async2sync产生的内部DFF状态wire分配稳定公共名，供gtech与AIG共用
+struct ExposeLatchesPass : public Pass {
+    ExposeLatchesPass() : Pass("expose_latches", "Assign deterministic public names to internal DFF Q wires") { }
+
+    void execute(std::vector<std::string> args, RTLIL::Design *design) override {
+        log_header(design, "Executing EXPOSE_LATCHES pass.\n");
+        extra_args(args, 1, design);
+
+        for (auto module : design->selected_modules()) {
+            SigMap sigmap(module);
+            std::vector<Wire*> internal_q_wires;
+            pool<Wire*> seen;
+
+            for (auto cell : module->cells()) {
+                if (!SignalMapper::is_dff_cell(cell))
+                    continue;
+
+                SigBit q_bit = sigmap(cell->getPort(ID::Q)[0]);
+                if (q_bit.wire && q_bit.wire->name[0] != '\\' && !seen.count(q_bit.wire)) {
+                    seen.insert(q_bit.wire);
+                    internal_q_wires.push_back(q_bit.wire);
+                }
+            }
+
+            // 稳定排序，保证每次综合命名一致
+            std::sort(internal_q_wires.begin(), internal_q_wires.end(),
+                [](const Wire *a, const Wire *b) { return a->name.str() < b->name.str(); });
+
+            size_t idx = 0;
+            for (Wire *w : internal_q_wires) {
+                IdString new_name("\\__fv_ff_" + std::to_string(idx++));
+                while (module->wire(new_name) != nullptr) {
+                    new_name = IdString("\\__fv_ff_" + std::to_string(idx++));
+                }
+                module->rename(w, new_name);
+            }
+
+            log("Exposed %zu internal DFF state wire(s) in module %s\n",
+                internal_q_wires.size(), log_id(module));
+        }
+    }
+} ExposeLatchesPass;
 
 // Yosys Pass: 输出信号映射和AIGER
 struct WriteSignalMapPass : public Pass {

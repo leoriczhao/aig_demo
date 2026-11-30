@@ -118,7 +118,11 @@ module testbench;
     // VPI Trace初始化 (由VPI插件提供)
 `ifdef TRACE_SIGNAL_LIST
     initial begin
+`ifdef TRACE_TICK_PERIOD
+        $trace_init(`TRACE_SIGNAL_LIST, "testbench.dut.clk", `TRACE_OUTPUT_FILE, `TRACE_TICK_PERIOD, `TRACE_CHECKPOINT_INTERVAL);
+`else
         $trace_init(`TRACE_SIGNAL_LIST, "testbench.dut.clk", `TRACE_OUTPUT_FILE);
+`endif
     end
 `endif
 

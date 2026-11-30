@@ -33,6 +33,7 @@
 static vpiHandle signal_handles[MAX_SIGNALS];
 static char signal_names[MAX_SIGNALS][MAX_NAME_LEN];
 static int signal_widths[MAX_SIGNALS];
+static int signal_is_latch[MAX_SIGNALS];
 static int num_signals = 0;
 
 static FILE* trace_file = NULL;
@@ -40,10 +41,16 @@ static PLI_INT64 current_time = 0;
 static int last_clk_value = 0;
 static int initialized = 0;
 static int pending_ro_sample = 0;
+static PLI_INT64 tick_period = 0;
+static int checkpoint_interval = 1;
+static PLI_INT64 sample_index = 0;
+
+static void schedule_readonly_sample(void);
+static void schedule_next_tick(void);
 
 /**
  * 从配置文件加载需要采集的信号列表
- * 文件格式：每行一个信号，格式为 <signal_name> <width>
+ * 文件格式：每行一个信号，格式为 <signal_name> <width> [input|latch]
  */
 static int load_signal_list(const char* config_file) {
     FILE* f = fopen(config_file, "r");
@@ -52,16 +59,19 @@ static int load_signal_list(const char* config_file) {
         return 0;
     }
 
+    num_signals = 0;
     char line[MAX_NAME_LEN];
     while (fgets(line, sizeof(line), f) && num_signals < MAX_SIGNALS) {
         /* 去除换行符 */
         line[strcspn(line, "\n\r")] = 0;
         if (strlen(line) == 0) continue;
 
-        /* 解析信号名和位宽 */
+        /* 解析信号名、位宽与可选类型 (input / latch) */
         char name[MAX_NAME_LEN];
+        char kind[64] = "input";
         int width = 1;
-        if (sscanf(line, "%s %d", name, &width) < 1) {
+        int parsed = sscanf(line, "%511s %d %63s", name, &width, kind);
+        if (parsed < 1) {
             continue;
         }
 
@@ -74,10 +84,13 @@ static int load_signal_list(const char* config_file) {
 
         signal_handles[num_signals] = handle;
         strncpy(signal_names[num_signals], name, MAX_NAME_LEN - 1);
+        signal_names[num_signals][MAX_NAME_LEN - 1] = '\0';
         signal_widths[num_signals] = vpi_get(vpiSize, handle);
+        signal_is_latch[num_signals] = (parsed >= 3 && strcmp(kind, "latch") == 0) ? 1 : 0;
 
-        vpi_printf("Registered signal: %s (width=%d)\n",
-                   signal_names[num_signals], signal_widths[num_signals]);
+        vpi_printf("Registered signal: %s (width=%d, type=%s)\n",
+                   signal_names[num_signals], signal_widths[num_signals],
+                   signal_is_latch[num_signals] ? "latch" : "input");
         num_signals++;
     }
 
@@ -87,24 +100,71 @@ static int load_signal_list(const char* config_file) {
 }
 
 /**
- * 采集一次所有信号值
+ * 采集一次信号值
+ * checkpoint模式：采集全部信号 (PI + Latch)
+ * 非checkpoint模式：只采集 PI (signal_is_latch == 0)
  */
 static void sample_signals(void) {
     if (!trace_file) return;
 
+    int is_checkpoint = (checkpoint_interval <= 1) || ((sample_index % checkpoint_interval) == 0);
+
     s_vpi_value value;
     value.format = vpiBinStrVal;
 
-    /* 写入时间戳 */
-    fprintf(trace_file, "#%lld\n", (long long)current_time);
+    /* 写入时间戳与帧类型 */
+    if (checkpoint_interval > 1) {
+        fprintf(trace_file, "#%lld %s\n", (long long)current_time,
+                is_checkpoint ? "@checkpoint" : "@pi");
+    } else {
+        fprintf(trace_file, "#%lld\n", (long long)current_time);
+    }
 
-    /* 采集每个信号 */
+    /* 采集信号 */
     for (int i = 0; i < num_signals; i++) {
+        if (!is_checkpoint && signal_is_latch[i]) {
+            continue;
+        }
         vpi_get_value(signal_handles[i], &value);
         fprintf(trace_file, "%s %s\n", signal_names[i], value.value.str);
     }
 
+    sample_index++;
     fflush(trace_file);
+}
+
+/**
+ * 独立 tick 定时器回调：在每个 tick 时刻预约 ReadOnlySynch 采样
+ */
+static PLI_INT32 tick_delay_callback(p_cb_data cb_data) {
+    (void)cb_data;
+    if (!initialized || !trace_file) return 0;
+
+    schedule_readonly_sample();
+    return 0;
+}
+
+/**
+ * 预约下一个独立 tick (延迟 tick_period)
+ */
+static void schedule_next_tick(void) {
+    if (!initialized || !trace_file || tick_period <= 0) return;
+
+    s_cb_data cb_data;
+    s_vpi_time time_s;
+
+    time_s.type = vpiSimTime;
+    time_s.high = (PLI_UINT32)((PLI_UINT64)tick_period >> 32);
+    time_s.low = (PLI_UINT32)((PLI_UINT64)tick_period & 0xFFFFFFFFULL);
+
+    cb_data.reason = cbAfterDelay;
+    cb_data.cb_rtn = tick_delay_callback;
+    cb_data.obj = NULL;
+    cb_data.time = &time_s;
+    cb_data.value = NULL;
+    cb_data.user_data = NULL;
+
+    vpi_register_cb(&cb_data);
 }
 
 /**
@@ -114,7 +174,7 @@ static PLI_INT32 readonly_synch_callback(p_cb_data cb_data) {
     (void)cb_data;
     pending_ro_sample = 0;
 
-    if (!trace_file) return 0;
+    if (!initialized || !trace_file) return 0;
 
     s_vpi_time time_s;
     time_s.type = vpiSimTime;
@@ -122,6 +182,10 @@ static PLI_INT32 readonly_synch_callback(p_cb_data cb_data) {
     current_time = ((PLI_INT64)time_s.high << 32) | time_s.low;
 
     sample_signals();
+
+    if (tick_period > 0) {
+        schedule_next_tick();
+    }
     return 0;
 }
 
@@ -263,8 +327,31 @@ static PLI_INT32 trace_init_calltf(PLI_BYTE8* user_data) {
     vpi_get_value(arg, &val);
     char output_file[MAX_NAME_LEN];
     strncpy(output_file, val.value.str, MAX_NAME_LEN - 1);
+    output_file[MAX_NAME_LEN - 1] = '\0';
 
-    vpi_free_object(args_iter);
+    /* 可选参数4: 独立 tick 周期 (>0 启用独立 tick 采样，0 为时钟上升沿采样) */
+    tick_period = 0;
+    checkpoint_interval = 1;
+    sample_index = 0;
+
+    arg = vpi_scan(args_iter);
+    if (arg != NULL) {
+        s_vpi_value int_val;
+        int_val.format = vpiIntVal;
+        vpi_get_value(arg, &int_val);
+        tick_period = (PLI_INT64)int_val.value.integer;
+
+        /* 可选参数5: checkpoint 间隔周期 (如 64) */
+        arg = vpi_scan(args_iter);
+        if (arg != NULL) {
+            vpi_get_value(arg, &int_val);
+            if (int_val.value.integer >= 1) {
+                checkpoint_interval = int_val.value.integer;
+            }
+            /* 仅当 vpi_scan 尚未返回 NULL 时才手动释放迭代器 */
+            vpi_free_object(args_iter);
+        }
+    }
 
     /* 打开输出文件 */
     trace_file = fopen(output_file, "w");
@@ -281,18 +368,32 @@ static PLI_INT32 trace_init_calltf(PLI_BYTE8* user_data) {
     }
 
     /* 写入header */
+    if (checkpoint_interval > 1 || tick_period > 0) {
+        fprintf(trace_file, "$tick_period %lld\n", (long long)tick_period);
+        fprintf(trace_file, "$checkpoint_interval %d\n", checkpoint_interval);
+    }
     fprintf(trace_file, "$signals %d\n", num_signals);
     for (int i = 0; i < num_signals; i++) {
-        fprintf(trace_file, "%s %d\n", signal_names[i], signal_widths[i]);
+        if (checkpoint_interval > 1) {
+            fprintf(trace_file, "%s %d %s\n", signal_names[i], signal_widths[i],
+                    signal_is_latch[i] ? "latch" : "input");
+        } else {
+            fprintf(trace_file, "%s %d\n", signal_names[i], signal_widths[i]);
+        }
     }
     fprintf(trace_file, "$end\n");
     fflush(trace_file);
 
-    /* 注册时钟回调 */
-    if (!register_clock_callback(clk_name)) {
-        fclose(trace_file);
-        trace_file = NULL;
-        return 0;
+    /* 仅在非独立 tick 模式下注册时钟边沿回调 */
+    if (tick_period <= 0) {
+        if (!register_clock_callback(clk_name)) {
+            fclose(trace_file);
+            trace_file = NULL;
+            return 0;
+        }
+    } else {
+        vpi_printf("Independent tick mode: tick_period=%lld, checkpoint_interval=%d\n",
+                   (long long)tick_period, checkpoint_interval);
     }
 
     initialized = 1;

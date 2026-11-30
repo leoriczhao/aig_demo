@@ -31,6 +31,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "aig_simulator.hpp"
@@ -53,6 +54,7 @@ struct SignalMapping
   int width = 0;
   std::string type;
   bool is_sampled = false;
+  bool internal_state = false;
   std::vector<BitMapping> bits;
 };
 
@@ -61,6 +63,7 @@ class SignalPropagator
 public:
   bool load_mapping( const std::string& mapping_filename );
   void bind_trace_signals( const TraceReader& trace );
+  void set_output_filter( const std::unordered_set<std::string>& selected_signals );
 
   std::unordered_map<std::string, std::string> propagate_cycle(
       const TraceCycle& cycle,
@@ -71,9 +74,12 @@ public:
     return signals_;
   }
 
+  std::vector<const SignalMapping*> output_signals() const;
+
 private:
   std::vector<SignalMapping> signals_;
   std::unordered_map<std::string, std::string> rtl_to_trace_name_;
+  std::unordered_set<std::string> output_filter_;
 };
 
 } /* namespace fullvision */

@@ -75,6 +75,7 @@ bool SignalPropagator::load_mapping( const std::string& mapping_filename )
     sig.width = obj.value( "width", 1 );
     sig.type = obj.value( "type", "unknown" );
     sig.is_sampled = obj.value( "is_sampled", false );
+    sig.internal_state = obj.value( "internal_state", false );
 
     if ( obj.contains( "bits" ) && obj["bits"].is_array() )
     {
@@ -128,6 +129,31 @@ void SignalPropagator::bind_trace_signals( const TraceReader& trace )
   }
 }
 
+void SignalPropagator::set_output_filter( const std::unordered_set<std::string>& selected_signals )
+{
+  output_filter_ = selected_signals;
+}
+
+std::vector<const SignalMapping*> SignalPropagator::output_signals() const
+{
+  std::vector<const SignalMapping*> out;
+  for ( const auto& sig : signals_ )
+  {
+    if ( !output_filter_.empty() )
+    {
+      if ( output_filter_.count( sig.name ) > 0 )
+      {
+        out.push_back( &sig );
+      }
+    }
+    else if ( !sig.internal_state )
+    {
+      out.push_back( &sig );
+    }
+  }
+  return out;
+}
+
 std::unordered_map<std::string, std::string> SignalPropagator::propagate_cycle(
     const TraceCycle& cycle,
     AIGSimulator& simulator ) const
@@ -172,12 +198,14 @@ std::unordered_map<std::string, std::string> SignalPropagator::propagate_cycle(
   // 2. Evaluate all combinational AND nodes
   simulator.evaluate();
 
-  // 3. Reconstruct every mapped RTL signal (inputs, latches, and combinational)
+  // 3. Reconstruct target RTL signals (all non-internal signals, or user-selected subset)
+  const auto targets = output_signals();
   std::unordered_map<std::string, std::string> result;
-  result.reserve( signals_.size() );
+  result.reserve( targets.size() );
 
-  for ( const auto& sig : signals_ )
+  for ( const SignalMapping* sig_ptr : targets )
   {
+    const SignalMapping& sig = *sig_ptr;
     const int width = std::max( 1, sig.width );
     std::string bits_str( static_cast<size_t>( width ), '0' );
 

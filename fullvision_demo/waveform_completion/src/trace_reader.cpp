@@ -89,6 +89,12 @@ bool TraceReader::load( const std::string& filename )
       continue;
     }
 
+    // Skip metadata directives such as $tick_period / $checkpoint_interval
+    if ( line[0] == '$' )
+    {
+      continue;
+    }
+
     if ( in_header )
     {
       std::istringstream iss( line );

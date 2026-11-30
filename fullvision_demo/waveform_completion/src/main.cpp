@@ -28,7 +28,9 @@
 */
 
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <unordered_set>
 
 #include "aig_simulator.hpp"
 #include "signal_propagator.hpp"
@@ -42,7 +44,25 @@ void print_usage( const char* prog )
 {
   std::cout << "Usage: " << prog
             << " --aig <file.aag> --mapping <mapping.json> --trace <file.trace> --output <out.vcd>"
-            << " [--scope <name>] [--timescale <unit>]\n";
+            << " [--signals <sig1,sig2,...>] [--scope <name>] [--timescale <unit>]\n";
+}
+
+std::unordered_set<std::string> parse_signal_list( const std::string& csv )
+{
+  std::unordered_set<std::string> out;
+  std::istringstream iss( csv );
+  std::string item;
+  while ( std::getline( iss, item, ',' ) )
+  {
+    const size_t s = item.find_first_not_of( " \t" );
+    if ( s == std::string::npos )
+    {
+      continue;
+    }
+    const size_t e = item.find_last_not_of( " \t" );
+    out.insert( item.substr( s, e - s + 1 ) );
+  }
+  return out;
 }
 
 } /* namespace */
@@ -53,6 +73,7 @@ int main( int argc, char* argv[] )
   std::string mapping_file;
   std::string trace_file;
   std::string output_file;
+  std::string signals_csv;
   std::string scope_name = "dut";
   std::string timescale = "1ps";
 
@@ -79,6 +100,10 @@ int main( int argc, char* argv[] )
     else if ( arg == "--output" && i + 1 < argc )
     {
       output_file = argv[++i];
+    }
+    else if ( arg == "--signals" && i + 1 < argc )
+    {
+      signals_csv = argv[++i];
     }
     else if ( arg == "--scope" && i + 1 < argc )
     {
@@ -120,7 +145,13 @@ int main( int argc, char* argv[] )
   {
     return 1;
   }
-  std::cout << "Loaded mapping: " << propagator.signals().size() << " RTL signals\n";
+  if ( !signals_csv.empty() )
+  {
+    propagator.set_output_filter( parse_signal_list( signals_csv ) );
+  }
+  const auto out_sigs = propagator.output_signals();
+  std::cout << "Loaded mapping: " << propagator.signals().size() << " total signals, "
+            << out_sigs.size() << " output RTL signals\n";
 
   fullvision::TraceReader trace;
   if ( !trace.load( trace_file ) )
@@ -138,9 +169,9 @@ int main( int argc, char* argv[] )
     return 1;
   }
 
-  for ( const auto& sig : propagator.signals() )
+  for ( const auto* sig : out_sigs )
   {
-    vcd.add_signal( sig.name, sig.width );
+    vcd.add_signal( sig->name, sig->width );
   }
   vcd.write_header( scope_name, timescale );
 
