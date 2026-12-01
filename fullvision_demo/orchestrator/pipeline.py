@@ -56,6 +56,8 @@ class PipelineConfig:
     # 黑盒 / emu_framework 统一存储后端配置
     blackbox_stubs: List[Path] = field(default_factory=list)
     framework_sources: List[Path] = field(default_factory=list)
+    extract_memories: bool = False
+    extract_mem_min_bits: int = 256
 
     # 验证存在差异时是否判定失败 (CI使用)
     strict_verify: bool = False
@@ -70,7 +72,7 @@ class PipelineConfig:
 
     @property
     def has_blackboxes(self) -> bool:
-        return len(self.blackbox_stubs) > 0
+        return len(self.blackbox_stubs) > 0 or self.extract_memories
 
     @property
     def emu_netlist_file(self) -> Path:
@@ -145,8 +147,10 @@ class FullVisionPipeline:
             output_netlist=self.config.netlist_file,
             output_aig=self.config.aig_file,
             output_mapping=self.config.mapping_file,
-            blackbox_files=self.config.blackbox_stubs if self.config.has_blackboxes else None,
+            blackbox_files=self.config.blackbox_stubs if self.config.blackbox_stubs else None,
             output_emu_netlist=self.config.emu_netlist_file if self.config.has_blackboxes else None,
+            extract_memories=self.config.extract_memories,
+            extract_mem_min_bits=self.config.extract_mem_min_bits,
             verbose=True
         )
 
@@ -314,10 +318,19 @@ class FullVisionPipeline:
         sim_netlist = (
             self.config.emu_netlist_file if self.config.has_blackboxes else self.config.netlist_file
         )
+        emu_framework_files = list(self.config.framework_sources)
+        if self.config.extract_memories:
+            for default_mem in [
+                PROJECT_ROOT / "emu_framework" / "mem" / "emu_mem_sync.v",
+                PROJECT_ROOT / "emu_framework" / "mem" / "emu_mem_async.v",
+            ]:
+                if default_mem.exists() and default_mem not in emu_framework_files:
+                    emu_framework_files.append(default_mem)
+
         compile_cmd.extend([
             str(testbench),
             str(sim_netlist)
-        ] + [str(p) for p in self.config.framework_sources])
+        ] + [str(p) for p in emu_framework_files])
 
         logger.info(f"  Netlist: {sim_netlist} ({'emu+framework' if self.config.has_blackboxes else 'gtech'})")
         logger.info(f"  Testbench: {testbench}")
@@ -539,8 +552,8 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="FullVision Demo Pipeline")
-    parser.add_argument("--dut", help="RTL DUT file (default: dut/mini_cpu.v)")
-    parser.add_argument("--testbench", help="Testbench file (default: dut/testbench.v)")
+    parser.add_argument("--dut", help="RTL DUT file (default: designs/mini_cpu/mini_cpu.v)")
+    parser.add_argument("--testbench", help="Testbench file (default: designs/mini_cpu/testbench.v)")
     parser.add_argument("--top", default="mini_cpu", help="Top module name")
     parser.add_argument("--output-dir", help="Output directory (default: output)")
     parser.add_argument("--stop-after",
@@ -558,14 +571,18 @@ def main():
                         help="Yosys blackbox stub Verilog file (repeatable)")
     parser.add_argument("--framework-src", action="append", default=[],
                         help="Framework backend Verilog file for RTL/emu simulation (repeatable)")
+    parser.add_argument("--extract-memories", action="store_true",
+                        help="Automatically extract plain RTL memories into emu_mem_sync / emu_mem_async backends")
+    parser.add_argument("--extract-mem-min-bits", type=int, default=256,
+                        help="Minimum total bits for automatic RTL memory extraction (default: 256)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail verification if any VCD difference is found")
 
     args = parser.parse_args()
 
     # 默认路径 (转为绝对路径: 仿真在output_dir下运行, 相对路径会错位)
-    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "dut" / "mini_cpu.v"
-    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "dut" / "testbench.v"
+    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "designs" / "mini_cpu" / "mini_cpu.v"
+    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "designs" / "mini_cpu" / "testbench.v"
     output_dir = Path(args.output_dir).resolve() if args.output_dir else PROJECT_ROOT / "output"
     blackbox_stubs = [Path(p).resolve() for p in args.blackbox_stub]
     framework_sources = [Path(p).resolve() for p in args.framework_src]
@@ -581,6 +598,8 @@ def main():
         target_signals=args.signals,
         blackbox_stubs=blackbox_stubs,
         framework_sources=framework_sources,
+        extract_memories=args.extract_memories,
+        extract_mem_min_bits=args.extract_mem_min_bits,
         strict_verify=args.strict
     )
 

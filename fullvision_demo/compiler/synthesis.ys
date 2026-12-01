@@ -22,11 +22,14 @@ proc
 flatten
 opt
 
+# 可选：自动从纯 RTL 抽取 Memory 为统一接口黑盒 (emu_mem_sync / emu_mem_async)
+${EXTRACT_MEMORIES_CMDS}
+
 # 将异步复位DFF转换为同步DFF，并合法化为纯边沿触发DFF
 async2sync
 techmap
 opt
-dfflegalize -cell $_DFF_P_ x -cell $_DFF_N_ x
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFF_N_ 01
 opt -nodffe -nosdff
 
 # 给async2sync产生的内部DFF状态线分配稳定的公共名，确保emu/gtech与AIG共享同一批寄存器名

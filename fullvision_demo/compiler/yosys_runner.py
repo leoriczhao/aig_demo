@@ -35,6 +35,8 @@ class YosysRunner:
         output_mapping: Optional[Path] = None,
         blackbox_files: Optional[List[Path]] = None,
         output_emu_netlist: Optional[Path] = None,
+        extract_memories: bool = False,
+        extract_mem_min_bits: int = 256,
         verbose: bool = False
     ) -> bool:
         """
@@ -48,6 +50,8 @@ class YosysRunner:
             output_mapping: 信号映射JSON输出路径
             blackbox_files: 可选的黑盒接口桩文件列表 (供Memory/黑盒IP使用)
             output_emu_netlist: 可选的保留黑盒实例的emu网表输出路径 (框架+DUT仿真/上板用)
+            extract_memories: 是否自动从纯RTL抽取Memory为emu_mem_sync/emu_mem_async
+            extract_mem_min_bits: 自动抽取Memory的最小bit数阈值
             verbose: 是否输出详细信息
 
         Returns:
@@ -73,6 +77,15 @@ class YosysRunner:
         read_bb_cmds = "\n".join(
             f"read_verilog {Path(p).resolve()}" for p in (blackbox_files or [])
         )
+        extract_mem_cmds = ""
+        if extract_memories:
+            extract_mem_cmds = "\n".join([
+                "memory_dff",
+                "opt_clean",
+                f"extract_memories -min_bits {extract_mem_min_bits}",
+                "memory_map",
+                "opt",
+            ])
         write_emu_cmd = ""
         if output_emu_netlist is not None:
             output_emu_netlist.parent.mkdir(parents=True, exist_ok=True)
@@ -80,6 +93,7 @@ class YosysRunner:
 
         # 替换变量
         script = template.replace("${READ_BLACKBOX_CMDS}", read_bb_cmds)
+        script = script.replace("${EXTRACT_MEMORIES_CMDS}", extract_mem_cmds)
         script = script.replace("${WRITE_EMU_NETLIST_CMD}", write_emu_cmd)
         script = script.replace("${DUT_FILE}", str(dut_file.absolute()))
         script = script.replace("${TOP_MODULE}", top_module)

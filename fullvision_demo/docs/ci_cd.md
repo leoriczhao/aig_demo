@@ -46,8 +46,8 @@ scripts/ci_integration.sh ci_output        # 用 simple_alu 跑真实流水线
 构建产物（`signal_mapper.so`、`trace_collector.vpi`、`waveform_completion`）和流水线输出会作为
 artifact 上传，保留 14 天。
 
-> 集成测试使用 simple_alu 而不是 mini_cpu，原因是 `dut/testbench.v` 中的 `$trace_init`
-> 被注释掉了，mini_cpu 在 trace 采集这一步一定会失败。
+> 集成测试默认使用 `designs/simple_alu`（耗时 <1s）；`designs/mini_cpu` 与 `designs/auto_mem_demo`
+> 也已支持通过 `orchestrator/pipeline.py` 跑完整两阶段流程。
 
 ## 发布流程
 

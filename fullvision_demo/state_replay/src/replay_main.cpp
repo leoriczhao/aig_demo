@@ -268,6 +268,8 @@ VerilatedVar* find_var_in_context( VerilatedContext* ctx, const std::string& sho
   {
     return nullptr;
   }
+  const std::string escaped_space = "\\" + short_name + " ";
+  const std::string escaped_nospace = "\\" + short_name;
   for ( const auto& kv : *scopes )
   {
     const VerilatedScope* scope = kv.second;
@@ -275,8 +277,15 @@ VerilatedVar* find_var_in_context( VerilatedContext* ctx, const std::string& sho
     {
       continue;
     }
-    VerilatedVar* v = scope->varFind( short_name.c_str() );
-    if ( v != nullptr )
+    if ( VerilatedVar* v = scope->varFind( short_name.c_str() ) )
+    {
+      return v;
+    }
+    if ( VerilatedVar* v = scope->varFind( escaped_space.c_str() ) )
+    {
+      return v;
+    }
+    if ( VerilatedVar* v = scope->varFind( escaped_nospace.c_str() ) )
     {
       return v;
     }
@@ -508,8 +517,11 @@ int main( int argc, char* argv[] )
     auto ctx = std::make_unique<VerilatedContext>();
     auto dut = std::make_unique<Vdut>( ctx.get(), "dut" );
 
-    // Bind every trace signal to its VerilatedVar* once per thread
+    // Bind every trace signal to its VerilatedVar* once per thread.
+    // If Yosys split a partially-driven register vector (e.g. __fv_ff_2) into
+    // a continuous wire + per-bit `\<name>_reg[b] ` regs, also bind each backing bit reg.
     std::vector<VerilatedVar*> vars( signals.size(), nullptr );
+    std::vector<std::vector<VerilatedVar*>> backing_bit_regs( signals.size() );
     for ( size_t i = 0; i < signals.size(); ++i )
     {
       vars[i] = find_var_in_context( ctx.get(), signals[i].short_name );
@@ -518,7 +530,31 @@ int main( int argc, char* argv[] )
         std::cerr << "Warning: VerilatedVar not found for signal: "
                   << signals[i].short_name << "\n";
       }
+      else if ( signals[i].is_latch && vars[i]->isContinuously() )
+      {
+        backing_bit_regs[i].resize( static_cast<size_t>( signals[i].width ), nullptr );
+        for ( int b = 0; b < signals[i].width; ++b )
+        {
+          const std::string reg_bit_name = signals[i].short_name + "_reg[" + std::to_string( b ) + "]";
+          backing_bit_regs[i][static_cast<size_t>( b )] = find_var_in_context( ctx.get(), reg_bit_name );
+        }
+      }
     }
+
+    auto write_signal = [&]( size_t s, const std::string& bin_str ) {
+      write_verilated_var( vars[s], bin_str );
+      if ( !backing_bit_regs[s].empty() )
+      {
+        for ( size_t b = 0; b < backing_bit_regs[s].size(); ++b )
+        {
+          if ( backing_bit_regs[s][b] != nullptr )
+          {
+            const std::string bit_val = bit_from_bin_str( bin_str, static_cast<int>( b ) ) ? "1" : "0";
+            write_verilated_var( backing_bit_regs[s][b], bit_val );
+          }
+        }
+      }
+    };
 
     while ( true )
     {
@@ -553,7 +589,7 @@ int main( int argc, char* argv[] )
           auto it = ckpt.values.find( signals[s].full_name );
           if ( it != ckpt.values.end() )
           {
-            write_verilated_var( vars[s], it->second );
+            write_signal( s, it->second );
             full_values[win.start_idx][s] = it->second;
           }
           else
