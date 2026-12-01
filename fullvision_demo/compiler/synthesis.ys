@@ -1,6 +1,9 @@
 # FullVision Demo - Yosys统一综合脚本
-# 输出gtech网表，并生成RTL信号到AIG节点的映射（包含内部信号）
+# 输出上板/仿真网表(保留黑盒) + 离线复原gtech网表(黑盒切为Pseudo-PI) + AIGER + 信号映射JSON
 # 需要加载signal_mapper插件: yosys -m signal_mapper.so
+
+# 读取可选的 Blackbox 接口桩声明 (用于 Memory / 黑盒 IP)
+${READ_BLACKBOX_CMDS}
 
 # 读取RTL设计
 read_verilog ${DUT_FILE}
@@ -26,10 +29,16 @@ opt
 dfflegalize -cell $_DFF_P_ x -cell $_DFF_N_ x
 opt -nodffe -nosdff
 
-# 给async2sync产生的内部DFF状态线分配稳定的公共名，确保gtech与AIG共享同一批寄存器名
+# 给async2sync产生的内部DFF状态线分配稳定的公共名，确保emu/gtech与AIG共享同一批寄存器名
 expose_latches
 
-# 输出同步化后的gtech网表 (用于iverilog采样与Verilator并行状态复原)
+# 若存在黑盒/统一Memory接口，先输出保留黑盒实例的 emu 网表 (框架+DUT上板/仿真用)
+${WRITE_EMU_NETLIST_CMD}
+
+# 将黑盒实例的输出端口(如Memory读口rdata)切为顶层Pseudo-PI，供离线Stage 1/2零后端依赖复原
+cut_blackboxes
+
+# 输出离线复原用gtech网表 (不含黑盒后端，供Verilator并行状态复原)
 write_verilog -noattr ${OUTPUT_NETLIST}
 
 # ============================================

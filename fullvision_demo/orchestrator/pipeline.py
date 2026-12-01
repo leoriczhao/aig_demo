@@ -14,8 +14,8 @@ import subprocess
 import sys
 import json
 from pathlib import Path
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import List, Optional
 import logging
 import time
 
@@ -53,6 +53,10 @@ class PipelineConfig:
     replay_threads: int = 0
     target_signals: Optional[str] = None
 
+    # 黑盒 / emu_framework 统一存储后端配置
+    blackbox_stubs: List[Path] = field(default_factory=list)
+    framework_sources: List[Path] = field(default_factory=list)
+
     # 验证存在差异时是否判定失败 (CI使用)
     strict_verify: bool = False
 
@@ -63,6 +67,14 @@ class PipelineConfig:
     @property
     def use_two_stage(self) -> bool:
         return self.checkpoint_interval > 1 or self.tick_period > 0
+
+    @property
+    def has_blackboxes(self) -> bool:
+        return len(self.blackbox_stubs) > 0
+
+    @property
+    def emu_netlist_file(self) -> Path:
+        return self.output_dir / "aig" / f"{self.top_module}_emu.v"
 
     @property
     def netlist_file(self) -> Path:
@@ -133,6 +145,8 @@ class FullVisionPipeline:
             output_netlist=self.config.netlist_file,
             output_aig=self.config.aig_file,
             output_mapping=self.config.mapping_file,
+            blackbox_files=self.config.blackbox_stubs if self.config.has_blackboxes else None,
+            output_emu_netlist=self.config.emu_netlist_file if self.config.has_blackboxes else None,
             verbose=True
         )
 
@@ -158,31 +172,35 @@ class FullVisionPipeline:
             with open(self.config.mapping_file, 'r') as f:
                 mapping = json.load(f)
 
-            # 生成信号列表 - 只包含需要采样的信号 (inputs + latches)
+            # 生成信号列表 - 只包含需要采样的信号 (inputs + latches + blackbox输出Pseudo-PI)
             sampled_signals = []
             for name, info in mapping['signals'].items():
                 if info.get('is_sampled', False):
                     width = info['width']
                     sig_type = info['type']
-                    # 添加testbench前缀
-                    full_name = f"testbench.dut.{name}"
-                    sampled_signals.append((full_name, width, sig_type))
+                    trace_name = f"testbench.dut.{name}"
+                    probe_path = info.get('probe_path')
+                    probe_name = f"testbench.dut.{probe_path}" if probe_path else trace_name
+                    sampled_signals.append((probe_name, width, sig_type, trace_name))
 
-            # 写入信号列表文件 (两阶段模式附加 input/latch 类型供 VPI 区分 PI 与 Checkpoint 寄存器)
+            # 写入信号列表文件 (两阶段模式附加 input/latch 类型; 黑盒读口附加第4列别名)
             with open(self.config.signal_list_file, 'w') as f:
-                for name, width, sig_type in sampled_signals:
-                    if self.config.use_two_stage:
-                        f.write(f"{name} {width} {sig_type}\n")
+                for probe_name, width, sig_type, trace_name in sampled_signals:
+                    if probe_name != trace_name:
+                        f.write(f"{probe_name} {width} {sig_type} {trace_name}\n")
+                    elif self.config.use_two_stage:
+                        f.write(f"{probe_name} {width} {sig_type}\n")
                     else:
-                        f.write(f"{name} {width}\n")
+                        f.write(f"{probe_name} {width}\n")
 
             logger.info(f"  Generated signal list with {len(sampled_signals)} signals")
             logger.info(f"  Signal list: {self.config.signal_list_file}")
 
             # 统计
-            input_count = sum(1 for _, _, t in sampled_signals if t == 'input')
-            latch_count = sum(1 for _, _, t in sampled_signals if t == 'latch')
-            logger.info(f"  Inputs: {input_count}, Latches: {latch_count}")
+            input_count = sum(1 for _, _, t, _ in sampled_signals if t == 'input')
+            latch_count = sum(1 for _, _, t, _ in sampled_signals if t == 'latch')
+            bb_count = sum(1 for p, _, _, tr in sampled_signals if p != tr)
+            logger.info(f"  Inputs: {input_count} (incl. {bb_count} blackbox outputs), Latches: {latch_count}")
 
             return True
 
@@ -217,7 +235,7 @@ class FullVisionPipeline:
             "-DGOLDEN_VCD",
             str(testbench),
             str(self.config.dut_file)
-        ]
+        ] + [str(p) for p in self.config.framework_sources]
 
         logger.info(f"  DUT: {self.config.dut_file} (original RTL)")
         logger.info(f"  Testbench: {testbench}")
@@ -293,12 +311,15 @@ class FullVisionPipeline:
                 f"-DTRACE_TICK_PERIOD={self.config.tick_period}",
                 f"-DTRACE_CHECKPOINT_INTERVAL={self.config.checkpoint_interval}",
             ])
+        sim_netlist = (
+            self.config.emu_netlist_file if self.config.has_blackboxes else self.config.netlist_file
+        )
         compile_cmd.extend([
             str(testbench),
-            str(self.config.netlist_file)  # gtech网表
-        ])
+            str(sim_netlist)
+        ] + [str(p) for p in self.config.framework_sources])
 
-        logger.info(f"  Netlist: {self.config.netlist_file} (gtech)")
+        logger.info(f"  Netlist: {sim_netlist} ({'emu+framework' if self.config.has_blackboxes else 'gtech'})")
         logger.info(f"  Testbench: {testbench}")
         if self.config.use_two_stage:
             logger.info(
@@ -533,6 +554,10 @@ def main():
                         help="Worker threads for Stage 1 Verilator state replay (0 = auto)")
     parser.add_argument("--signals",
                         help="Comma-separated RTL signal names for Stage 2 on-demand completion")
+    parser.add_argument("--blackbox-stub", action="append", default=[],
+                        help="Yosys blackbox stub Verilog file (repeatable)")
+    parser.add_argument("--framework-src", action="append", default=[],
+                        help="Framework backend Verilog file for RTL/emu simulation (repeatable)")
     parser.add_argument("--strict", action="store_true",
                         help="Fail verification if any VCD difference is found")
 
@@ -542,6 +567,8 @@ def main():
     dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "dut" / "mini_cpu.v"
     testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "dut" / "testbench.v"
     output_dir = Path(args.output_dir).resolve() if args.output_dir else PROJECT_ROOT / "output"
+    blackbox_stubs = [Path(p).resolve() for p in args.blackbox_stub]
+    framework_sources = [Path(p).resolve() for p in args.framework_src]
 
     config = PipelineConfig(
         dut_file=dut_file,
@@ -552,6 +579,8 @@ def main():
         checkpoint_interval=args.checkpoint_interval,
         replay_threads=args.replay_threads,
         target_signals=args.signals,
+        blackbox_stubs=blackbox_stubs,
+        framework_sources=framework_sources,
         strict_verify=args.strict
     )
 

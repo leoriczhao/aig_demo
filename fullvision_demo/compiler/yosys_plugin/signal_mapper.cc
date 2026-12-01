@@ -21,6 +21,11 @@ namespace RecordRtlSignals {
     dict<std::string, std::vector<int>> saved_signals;
 }
 
+// 全局变量：cut_blackboxes 记录的伪主输入 -> 原始黑盒输出探针路径 (如 "__fv_bb_u_dmem_rdata" -> "u_dmem.rdata")
+namespace CutBlackboxes {
+    dict<std::string, std::string> probe_paths;
+}
+
 // 信号映射器
 class SignalMapper {
 public:
@@ -326,7 +331,8 @@ public:
 
             // is_sampled: input和latch需要从trace采样
             bool is_sampled = (main_type == "input" || main_type == "latch");
-            bool is_internal_state = (name.rfind("__fv_ff_", 0) == 0);
+            bool is_internal_state = (name.rfind("__fv_ff_", 0) == 0 ||
+                                      name.rfind("__fv_bb_", 0) == 0);
 
             f << "    \"" << escape_json(name) << "\": {\n";
             f << "      \"width\": " << width << ",\n";
@@ -334,6 +340,9 @@ public:
             f << "      \"is_sampled\": " << (is_sampled ? "true" : "false") << ",\n";
             if (is_internal_state) {
                 f << "      \"internal_state\": true,\n";
+            }
+            if (CutBlackboxes::probe_paths.count(name)) {
+                f << "      \"probe_path\": \"" << escape_json(CutBlackboxes::probe_paths.at(name)) << "\",\n";
             }
             f << "      \"bits\": [";
 
@@ -531,6 +540,7 @@ struct RecordRtlSignalsPass : public Pass {
         extra_args(args, 1, design);
 
         RecordRtlSignals::saved_signals.clear();
+        CutBlackboxes::probe_paths.clear();
 
         for (auto module : design->selected_modules()) {
             size_t total_bits = 0;
@@ -595,6 +605,115 @@ struct ExposeLatchesPass : public Pass {
         }
     }
 } ExposeLatchesPass;
+
+// Yosys Pass: 切掉 blackbox (Memory / 黑盒 IP) 实例，将其输出端口提升为顶层伪输入 (Pseudo-PI)
+struct CutBlackboxesPass : public Pass {
+    CutBlackboxesPass() : Pass("cut_blackboxes", "Replace blackbox instances with pseudo-PI ports for offline replay/AIG") { }
+
+    static std::string sanitize_ident(const std::string &s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_') {
+                out.push_back(c);
+            } else {
+                out.push_back('_');
+            }
+        }
+        return out;
+    }
+
+    void execute(std::vector<std::string> args, RTLIL::Design *design) override {
+        log_header(design, "Executing CUT_BLACKBOXES pass.\n");
+        extra_args(args, 1, design);
+
+        CutBlackboxes::probe_paths.clear();
+
+        for (auto module : design->selected_modules()) {
+            if (module->get_bool_attribute(ID::blackbox))
+                continue;
+
+            std::vector<Cell*> bb_cells;
+            for (auto cell : module->cells()) {
+                Module *bb_mod = design->module(cell->type);
+                if (bb_mod && bb_mod->get_bool_attribute(ID::blackbox)) {
+                    bb_cells.push_back(cell);
+                }
+            }
+
+            if (bb_cells.empty()) {
+                log("No blackbox instances found in module %s\n", log_id(module));
+                continue;
+            }
+
+            std::sort(bb_cells.begin(), bb_cells.end(),
+                [](const Cell *a, const Cell *b) { return a->name.str() < b->name.str(); });
+
+            size_t pseudo_pi_count = 0;
+
+            for (Cell *cell : bb_cells) {
+                Module *bb_mod = design->module(cell->type);
+                std::string inst_name = cell->name.str();
+                if (!inst_name.empty() && inst_name[0] == '\\')
+                    inst_name = inst_name.substr(1);
+                std::string safe_inst = sanitize_ident(inst_name);
+
+                // 按端口名排序，确保伪输入端口顺序稳定
+                std::vector<IdString> port_ids;
+                for (auto &conn : cell->connections()) {
+                    port_ids.push_back(conn.first);
+                }
+                std::sort(port_ids.begin(), port_ids.end(),
+                    [](const IdString &a, const IdString &b) { return a.str() < b.str(); });
+
+                for (const IdString &port_id : port_ids) {
+                    Wire *p_wire = bb_mod->wire(port_id);
+                    if (!p_wire)
+                        continue;
+
+                    SigSpec sig = cell->getPort(port_id);
+                    if (sig.empty())
+                        continue;
+
+                    std::string port_name = port_id.str();
+                    if (!port_name.empty() && port_name[0] == '\\')
+                        port_name = port_name.substr(1);
+
+                    if (p_wire->port_output) {
+                        std::string pseudo_name = "__fv_bb_" + safe_inst + "_" + sanitize_ident(port_name);
+                        IdString wire_id("\\" + pseudo_name);
+                        int suffix = 0;
+                        while (module->wire(wire_id) != nullptr) {
+                            pseudo_name = "__fv_bb_" + safe_inst + "_" + sanitize_ident(port_name) + "_" + std::to_string(suffix++);
+                            wire_id = IdString("\\" + pseudo_name);
+                        }
+
+                        Wire *pseudo_pi = module->addWire(wire_id, sig.size());
+                        pseudo_pi->port_input = true;
+                        module->connect(sig, SigSpec(pseudo_pi));
+
+                        CutBlackboxes::probe_paths[pseudo_name] = inst_name + "." + port_name;
+                        pseudo_pi_count++;
+                        log("  Cut blackbox output %s.%s (%d bits) -> pseudo-PI %s\n",
+                            inst_name.c_str(), port_name.c_str(), sig.size(), pseudo_name.c_str());
+                    } else if (p_wire->port_input) {
+                        // 给输入锥加 keep 锚点，防止移除黑盒实例后 opt_clean 删掉驱动黑盒输入的组合逻辑
+                        Wire *keep_anchor = module->addWire(NEW_ID, sig.size());
+                        keep_anchor->set_bool_attribute(ID::keep);
+                        module->connect(SigSpec(keep_anchor), sig);
+                    }
+                }
+
+                module->remove(cell);
+            }
+
+            module->fixup_ports();
+            log("Cut %zu blackbox instance(s) in module %s, created %zu pseudo-PI port(s)\n",
+                bb_cells.size(), log_id(module), pseudo_pi_count);
+        }
+    }
+} CutBlackboxesPass;
 
 // Yosys Pass: 输出信号映射和AIGER
 struct WriteSignalMapPass : public Pass {

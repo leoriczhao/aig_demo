@@ -7,7 +7,7 @@ Yosys Runner - 调用yosys进行RTL综合
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 import logging
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -33,6 +33,8 @@ class YosysRunner:
         output_netlist: Path,
         output_aig: Path,
         output_mapping: Optional[Path] = None,
+        blackbox_files: Optional[List[Path]] = None,
+        output_emu_netlist: Optional[Path] = None,
         verbose: bool = False
     ) -> bool:
         """
@@ -41,9 +43,11 @@ class YosysRunner:
         Args:
             dut_file: RTL源文件路径
             top_module: 顶层模块名
-            output_netlist: gtech网表输出路径
+            output_netlist: 离线复原用gtech网表输出路径 (黑盒已切为Pseudo-PI)
             output_aig: AIGER文件输出路径
             output_mapping: 信号映射JSON输出路径
+            blackbox_files: 可选的黑盒接口桩文件列表 (供Memory/黑盒IP使用)
+            output_emu_netlist: 可选的保留黑盒实例的emu网表输出路径 (框架+DUT仿真/上板用)
             verbose: 是否输出详细信息
 
         Returns:
@@ -66,8 +70,18 @@ class YosysRunner:
         if output_mapping is None:
             output_mapping = output_aig.parent / f"{output_aig.stem}_mapping.json"
 
+        read_bb_cmds = "\n".join(
+            f"read_verilog {Path(p).resolve()}" for p in (blackbox_files or [])
+        )
+        write_emu_cmd = ""
+        if output_emu_netlist is not None:
+            output_emu_netlist.parent.mkdir(parents=True, exist_ok=True)
+            write_emu_cmd = f"write_verilog -noattr {output_emu_netlist.resolve()}"
+
         # 替换变量
-        script = template.replace("${DUT_FILE}", str(dut_file.absolute()))
+        script = template.replace("${READ_BLACKBOX_CMDS}", read_bb_cmds)
+        script = script.replace("${WRITE_EMU_NETLIST_CMD}", write_emu_cmd)
+        script = script.replace("${DUT_FILE}", str(dut_file.absolute()))
         script = script.replace("${TOP_MODULE}", top_module)
         script = script.replace("${OUTPUT_NETLIST}", str(output_netlist.absolute()))
         script = script.replace("${OUTPUT_AIG}", str(output_aig.absolute()))

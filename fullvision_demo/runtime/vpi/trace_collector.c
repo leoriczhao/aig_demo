@@ -50,7 +50,9 @@ static void schedule_next_tick(void);
 
 /**
  * 从配置文件加载需要采集的信号列表
- * 文件格式：每行一个信号，格式为 <signal_name> <width> [input|latch]
+ * 文件格式：每行一个信号，格式为 <vpi_probe_name> <width> [input|latch] [trace_alias]
+ * - 当指定 trace_alias 时，VPI 从 vpi_probe_name 采样（如黑盒读口 testbench.dut.u_dmem.rdata），
+ *   写入 trace 文件时使用 trace_alias（如离线伪主输入 testbench.dut.__fv_bb_u_dmem_rdata）
  */
 static int load_signal_list(const char* config_file) {
     FILE* f = fopen(config_file, "r");
@@ -60,37 +62,45 @@ static int load_signal_list(const char* config_file) {
     }
 
     num_signals = 0;
-    char line[MAX_NAME_LEN];
+    char line[MAX_NAME_LEN * 2];
     while (fgets(line, sizeof(line), f) && num_signals < MAX_SIGNALS) {
         /* 去除换行符 */
         line[strcspn(line, "\n\r")] = 0;
         if (strlen(line) == 0) continue;
 
-        /* 解析信号名、位宽与可选类型 (input / latch) */
-        char name[MAX_NAME_LEN];
+        /* 解析探针名、位宽、可选类型 (input/latch) 与可选 trace 别名 */
+        char probe_name[MAX_NAME_LEN];
         char kind[64] = "input";
+        char alias_name[MAX_NAME_LEN];
         int width = 1;
-        int parsed = sscanf(line, "%511s %d %63s", name, &width, kind);
+        int parsed = sscanf(line, "%511s %d %63s %511s", probe_name, &width, kind, alias_name);
         if (parsed < 1) {
             continue;
         }
 
         /* 获取信号句柄 */
-        vpiHandle handle = vpi_handle_by_name(name, NULL);
+        vpiHandle handle = vpi_handle_by_name(probe_name, NULL);
         if (handle == NULL) {
-            vpi_printf("WARNING: Signal not found: %s\n", name);
+            vpi_printf("WARNING: Signal not found: %s\n", probe_name);
             continue;
         }
 
+        const char* out_name = (parsed >= 4) ? alias_name : probe_name;
         signal_handles[num_signals] = handle;
-        strncpy(signal_names[num_signals], name, MAX_NAME_LEN - 1);
+        strncpy(signal_names[num_signals], out_name, MAX_NAME_LEN - 1);
         signal_names[num_signals][MAX_NAME_LEN - 1] = '\0';
         signal_widths[num_signals] = vpi_get(vpiSize, handle);
         signal_is_latch[num_signals] = (parsed >= 3 && strcmp(kind, "latch") == 0) ? 1 : 0;
 
-        vpi_printf("Registered signal: %s (width=%d, type=%s)\n",
-                   signal_names[num_signals], signal_widths[num_signals],
-                   signal_is_latch[num_signals] ? "latch" : "input");
+        if (parsed >= 4) {
+            vpi_printf("Registered signal: %s -> %s (width=%d, type=%s)\n",
+                       probe_name, signal_names[num_signals], signal_widths[num_signals],
+                       signal_is_latch[num_signals] ? "latch" : "input");
+        } else {
+            vpi_printf("Registered signal: %s (width=%d, type=%s)\n",
+                       signal_names[num_signals], signal_widths[num_signals],
+                       signal_is_latch[num_signals] ? "latch" : "input");
+        }
         num_signals++;
     }
 

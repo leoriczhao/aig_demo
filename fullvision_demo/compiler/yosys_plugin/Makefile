@@ -32,5 +32,7 @@ install: $(PLUGIN)
 test: $(PLUGIN)
 	@echo "Testing plugin loading..."
 	yosys -m ./$(PLUGIN) -p "help record_rtl_signals"
+	yosys -m ./$(PLUGIN) -p "help expose_latches"
+	yosys -m ./$(PLUGIN) -p "help cut_blackboxes"
 	yosys -m ./$(PLUGIN) -p "help write_signal_map"
 	@echo "Plugin test passed!"
