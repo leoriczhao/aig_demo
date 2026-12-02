@@ -142,7 +142,7 @@ public:
             }
         }
 
-        // 2. 收集DFF（支持各种类型，含async2sync后的$_DFF_P_/$_SDFF*）
+        // 2. 收集DFF（支持标准边沿触发及异步/同步复位各类Yosys内部DFF原语）
         for (auto cell : module->cells()) {
             if (is_dff_cell(cell)) {
                 SigBit q_bit = sigmap(cell->getPort(ID::Q)[0]);
@@ -247,12 +247,27 @@ public:
         dict<std::string, std::vector<std::tuple<int, int, bool, std::string>>> all_signals;
         // tuple: (bit_idx, aig_node, inverted, node_type)
 
+        // 收集直接连在 DFF Q 端的 wire，以及所有公共 wire 指针，避免对子模块别名线重复采样
+        pool<Wire*> direct_dff_wires;
+        for (auto cell : module->cells()) {
+            if (!is_dff_cell(cell))
+                continue;
+            SigSpec q_sig = cell->getPort(ID::Q);
+            for (int i = 0; i < q_sig.size(); i++) {
+                if (q_sig[i].wire) {
+                    direct_dff_wires.insert(q_sig[i].wire);
+                }
+            }
+        }
+
+        dict<std::string, Wire*> public_wire_map;
         // 1. 遍历所有当前公共wire
         for (auto wire : module->wires()) {
             if (wire->name[0] != '\\')
                 continue;
 
             std::string base_name = wire->name.str().substr(1);
+            public_wire_map[base_name] = wire;
 
             for (int i = 0; i < wire->width; i++) {
                 SigBit bit = sigmap(SigBit(wire, i));
@@ -298,6 +313,76 @@ public:
             }
         }
 
+        // 预先确定每个信号的主类型与是否采样（优先仅采样顶层PI和直接挂在DFF Q端的寄存器线，避免子模块别名重复采样）
+        dict<std::string, std::string> signal_main_type;
+        dict<std::string, bool> signal_is_sampled;
+        pool<int> covered_ci_nodes;
+
+        for (auto &it : all_signals) {
+            const std::string &name = it.first;
+            auto &bits = it.second;
+            std::sort(bits.begin(), bits.end());
+
+            std::string main_type = "optimized";
+            for (auto &b : bits) {
+                std::string t = std::get<3>(b);
+                if (t == "input" || t == "latch") {
+                    main_type = t;
+                    break;
+                } else if (t == "and" && main_type == "optimized") {
+                    main_type = t;
+                }
+            }
+            signal_main_type[name] = main_type;
+
+            Wire *w = public_wire_map.count(name) ? public_wire_map[name] : nullptr;
+            bool sampled = false;
+            if (main_type == "input") {
+                sampled = (w != nullptr && w->port_input);
+            } else if (main_type == "latch") {
+                sampled = (w != nullptr && direct_dff_wires.count(w) > 0);
+            }
+            signal_is_sampled[name] = sampled;
+            if (sampled) {
+                for (auto &b : bits) {
+                    const std::string &t = std::get<3>(b);
+                    int node_id = std::get<1>(b);
+                    if (node_id > 0 && (t == "input" || t == "latch")) {
+                        covered_ci_nodes.insert(node_id);
+                    }
+                }
+            }
+        }
+
+        // 兜底：若存在未被直接覆盖的 input/latch AIG 节点，补充选中对应信号
+        for (auto &it : all_signals) {
+            const std::string &name = it.first;
+            if (signal_is_sampled[name])
+                continue;
+            const std::string &main_type = signal_main_type[name];
+            if (main_type != "input" && main_type != "latch")
+                continue;
+            bool covers_missing = false;
+            for (auto &b : it.second) {
+                const std::string &t = std::get<3>(b);
+                int node_id = std::get<1>(b);
+                if (node_id > 0 && (t == "input" || t == "latch") && !covered_ci_nodes.count(node_id)) {
+                    covers_missing = true;
+                    break;
+                }
+            }
+            if (covers_missing) {
+                signal_is_sampled[name] = true;
+                for (auto &b : it.second) {
+                    const std::string &t = std::get<3>(b);
+                    int node_id = std::get<1>(b);
+                    if (node_id > 0 && (t == "input" || t == "latch")) {
+                        covered_ci_nodes.insert(node_id);
+                    }
+                }
+            }
+        }
+
         // 输出信号映射
         f << "  \"signals\": {\n";
 
@@ -309,29 +394,14 @@ public:
             const std::string &name = it.first;
             auto &bits = it.second;
 
-            // 排序
-            std::sort(bits.begin(), bits.end());
-
             // 计算width
             int width = 0;
             for (auto &b : bits) {
                 width = std::max(width, std::get<0>(b) + 1);
             }
 
-            // 确定主类型（大多数bit的类型）
-            std::string main_type = "optimized";
-            for (auto &b : bits) {
-                std::string t = std::get<3>(b);
-                if (t == "input" || t == "latch") {
-                    main_type = t;
-                    break;
-                } else if (t == "and" && main_type == "optimized") {
-                    main_type = t;
-                }
-            }
-
-            // is_sampled: input和latch需要从trace采样
-            bool is_sampled = (main_type == "input" || main_type == "latch");
+            const std::string &main_type = signal_main_type[name];
+            bool is_sampled = signal_is_sampled[name];
             bool is_internal_state = (name.rfind("__fv_ff_", 0) == 0 ||
                                       name.rfind("__fv_bb_", 0) == 0);
 
@@ -371,59 +441,6 @@ public:
         log("  Total RTL signals: %zu\n", all_signals.size());
         log("  Inputs: %zu, Latches: %zu, Outputs: %zu, ANDs: %zu\n",
             inputs.size(), latches.size(), outputs.size(), aig_ands.size());
-    }
-
-    // 收集信号用于导出
-    void collect_signals_for_export(
-        const std::vector<SigBit> &bits,
-        const std::string &type,
-        bool is_sampled,
-        dict<std::string, std::tuple<std::string, bool, std::vector<std::tuple<int, int, bool>>>> &all_signals
-    ) {
-        for (size_t i = 0; i < bits.size(); i++) {
-            SigBit bit = bits[i];
-            std::string name = "unknown";
-            int bit_idx = 0;
-            std::string full_name;
-
-            if (type == "latch" && latch_rtl_names.count(bit)) {
-                full_name = latch_rtl_names[bit];
-            } else if (rtl_names.count(bit)) {
-                full_name = rtl_names[bit];
-            }
-
-            if (!full_name.empty()) {
-                size_t bracket = full_name.find('[');
-                if (bracket != std::string::npos) {
-                    name = full_name.substr(0, bracket);
-                    bit_idx = std::stoi(full_name.substr(bracket + 1));
-                } else {
-                    name = full_name;
-                    bit_idx = 0;
-                }
-            } else {
-                for (auto wire : module->wires()) {
-                    for (int j = 0; j < wire->width; j++) {
-                        if (sigmap(SigBit(wire, j)) == bit) {
-                            name = wire->name.str();
-                            if (name[0] == '\\') name = name.substr(1);
-                            bit_idx = j;
-                            goto found;
-                        }
-                    }
-                }
-                found:;
-            }
-
-            int aig_lit = aig_map.count(bit) ? aig_map[bit] : -1;
-            int aig_node = aig_lit / 2;
-            bool inverted = (aig_lit % 2) == 1;
-
-            if (!all_signals.count(name)) {
-                all_signals[name] = std::make_tuple(type, is_sampled, std::vector<std::tuple<int, int, bool>>());
-            }
-            std::get<2>(all_signals[name]).push_back(std::make_tuple(bit_idx, aig_node, inverted));
-        }
     }
 
     // 导出AIGER格式（ASCII），包含symbol信息
@@ -532,9 +549,40 @@ private:
     }
 };
 
-// Yosys Pass: 记录RTL信号名
+// Yosys Pass: 记录RTL信号名（支持多层次模块递归展开，与 flatten 后的 \inst.wire 命名保持一致）
 struct RecordRtlSignalsPass : public Pass {
     RecordRtlSignalsPass() : Pass("record_rtl_signals", "Record RTL signal names for mapping") { }
+
+    static void record_module_recursive(RTLIL::Design *design, RTLIL::Module *mod,
+                                        const std::string &prefix, size_t &total_bits) {
+        if (mod == nullptr || mod->get_bool_attribute(ID::blackbox)) {
+            return;
+        }
+
+        for (auto wire : mod->wires()) {
+            if (wire->name[0] == '\\') {
+                std::string full_name = prefix + wire->name.str().substr(1);
+                auto &bits = RecordRtlSignals::saved_signals[full_name];
+                bits.clear();
+                for (int i = 0; i < wire->width; i++) {
+                    bits.push_back(wire->start_offset + i);
+                    total_bits++;
+                }
+            }
+        }
+
+        for (auto cell : mod->cells()) {
+            RTLIL::Module *submod = design->module(cell->type);
+            if (submod == nullptr || submod->get_bool_attribute(ID::blackbox)) {
+                continue;
+            }
+            if (cell->name[0] != '\\') {
+                continue;
+            }
+            std::string inst_name = cell->name.str().substr(1);
+            record_module_recursive(design, submod, prefix + inst_name + ".", total_bits);
+        }
+    }
 
     void execute(std::vector<std::string> args, RTLIL::Design *design) override {
         log_header(design, "Executing RECORD_RTL_SIGNALS pass.\n");
@@ -543,23 +591,18 @@ struct RecordRtlSignalsPass : public Pass {
         RecordRtlSignals::saved_signals.clear();
         CutBlackboxes::probe_paths.clear();
 
-        for (auto module : design->selected_modules()) {
-            size_t total_bits = 0;
-
-            for (auto wire : module->wires()) {
-                if (wire->name[0] == '\\') {
-                    std::string base_name = wire->name.str().substr(1);
-                    auto &bits = RecordRtlSignals::saved_signals[base_name];
-                    bits.clear();
-                    for (int i = 0; i < wire->width; i++) {
-                        bits.push_back(wire->start_offset + i);
-                        total_bits++;
-                    }
-                }
+        size_t total_bits = 0;
+        RTLIL::Module *top = design->top_module();
+        if (top != nullptr) {
+            record_module_recursive(design, top, "", total_bits);
+            log("Recorded %zu hierarchical RTL signals (%zu bits) from top module %s\n",
+                RecordRtlSignals::saved_signals.size(), total_bits, log_id(top));
+        } else {
+            for (auto module : design->selected_modules()) {
+                record_module_recursive(design, module, "", total_bits);
+                log("Recorded %zu RTL signals (%zu bits) from module %s\n",
+                    RecordRtlSignals::saved_signals.size(), total_bits, log_id(module));
             }
-
-            log("Recorded %zu RTL signals (%zu bits) from module %s\n",
-                RecordRtlSignals::saved_signals.size(), total_bits, log_id(module));
         }
     }
 } RecordRtlSignalsPass;
@@ -572,8 +615,8 @@ struct ExtractMemoriesPass : public Pass {
         log("\n");
         log("    extract_memories [-min_bits <N>]\n");
         log("\n");
-        log("Automatically extract 1R1W RTL memories with (width * size >= N) into\n");
-        log("emu_mem_sync (synchronous read) or emu_mem_async (combinational read)\n");
+        log("Automatically extract RTL memories with (width * size >= N) into\n");
+        log("emu_mem_sync / emu_mem_async (1R1W) or emu_mem_multi (multi-port/ROM/byte-WE)\n");
         log("blackbox cells. Smaller or unsupported memories are left for memory_map.\n");
         log("Default min_bits is 256.\n");
         log("\n");
@@ -623,6 +666,35 @@ struct ExtractMemoriesPass : public Pass {
         return mod;
     }
 
+    static Module* ensure_emu_mem_multi_blackbox(RTLIL::Design *design) {
+        IdString mod_name("\\emu_mem_multi");
+        Module *existing = design->module(mod_name);
+        if (existing != nullptr) {
+            existing->set_bool_attribute(ID::blackbox);
+            return existing;
+        }
+
+        Module *mod = design->addModule(mod_name);
+        mod->set_bool_attribute(ID::blackbox);
+
+        auto add_port = [&](const char *name, bool is_out) {
+            Wire *w = mod->addWire(IdString(name), 1);
+            w->port_input = !is_out;
+            w->port_output = is_out;
+        };
+
+        add_port("\\wr_clk", false);
+        add_port("\\wr_en", false);
+        add_port("\\wr_addr", false);
+        add_port("\\wr_data", false);
+        add_port("\\rd_clk", false);
+        add_port("\\rd_en", false);
+        add_port("\\rd_addr", false);
+        add_port("\\rd_data", true);
+        mod->fixup_ports();
+        return mod;
+    }
+
     static SigSpec fit_width(const SigSpec &sig, int target_width) {
         SigSpec res = sig;
         if (res.size() < target_width) {
@@ -666,61 +738,76 @@ struct ExtractMemoriesPass : public Pass {
                     continue;
                 }
 
-                if (mem.start_offset != 0 || mem.wr_ports.size() != 1 || mem.rd_ports.size() != 1) {
+                if (mem.start_offset != 0 || mem.rd_ports.empty()) {
                     log("  Skip unsupported memory %s (start=%d, wr=%zu, rd=%zu); leaving for memory_map\n",
                         log_id(mem.memid), mem.start_offset, mem.wr_ports.size(), mem.rd_ports.size());
                     continue;
                 }
 
-                const MemWr &wr = mem.wr_ports[0];
-                const MemRd &rd = mem.rd_ports[0];
-
-                if (!wr.clk_enable || !wr.clk_polarity) {
-                    log("  Skip memory %s with non-posedge write port\n", log_id(mem.memid));
-                    continue;
-                }
-                if (rd.clk_enable && !rd.clk_polarity) {
-                    log("  Skip memory %s with negedge read port\n", log_id(mem.memid));
-                    continue;
-                }
-                if (rd.arst != State::S0 || rd.srst != State::S0) {
-                    log("  Skip memory %s with reset on read port\n", log_id(mem.memid));
-                    continue;
-                }
-                if (rd.clk_enable && sigmap(rd.clk) != sigmap(wr.clk)) {
-                    log("  Skip memory %s with different read/write clocks\n", log_id(mem.memid));
-                    continue;
-                }
-
-                // 验证写使能为统一的字写使能 (所有 bit 连到同一 1-bit 信号)
-                if (wr.en.empty())
-                    continue;
-                SigBit we_bit = sigmap(wr.en[0]);
-                bool uniform_we = true;
-                for (int b = 1; b < wr.en.size(); b++) {
-                    if (sigmap(wr.en[b]) != we_bit) {
-                        uniform_we = false;
+                // 检查所有写端口和读端口的时钟极性与复位约束
+                bool supported = true;
+                for (const MemWr &wr : mem.wr_ports) {
+                    if (!wr.clk_enable || !wr.clk_polarity || wr.en.empty()) {
+                        supported = false;
                         break;
                     }
                 }
-                if (!uniform_we) {
-                    log("  Skip memory %s with byte-mask write enable\n", log_id(mem.memid));
+                for (const MemRd &rd : mem.rd_ports) {
+                    if (rd.clk_enable && !rd.clk_polarity) {
+                        supported = false;
+                        break;
+                    }
+                    if (rd.arst != State::S0 || rd.srst != State::S0) {
+                        supported = false;
+                        break;
+                    }
+                }
+                if (!supported) {
+                    log("  Skip memory %s with unsupported port polarity/reset; leaving for memory_map\n",
+                        log_id(mem.memid));
                     continue;
                 }
 
                 // 统一处理写透 (transparency) -> 若存在写优先透明读，先用软逻辑展开
-                if (rd.clk_enable && !rd.transparency_mask.empty() && rd.transparency_mask[0]) {
-                    FfInitVals initvals(&sigmap, module);
-                    mem.emulate_transparency(0, 0, &initvals);
+                FfInitVals initvals(&sigmap, module);
+                for (size_t r = 0; r < mem.rd_ports.size(); r++) {
+                    if (!mem.rd_ports[r].clk_enable)
+                        continue;
+                    for (size_t w = 0; w < mem.wr_ports.size(); w++) {
+                        if (w < mem.rd_ports[r].transparency_mask.size() &&
+                            mem.rd_ports[r].transparency_mask[w]) {
+                            mem.emulate_transparency(static_cast<int>(r), static_cast<int>(w), &initvals);
+                        }
+                    }
                 }
 
-                const bool is_sync_read = rd.clk_enable;
+                // 检测是否包含显式初始化数据 (如 ROM)
+                bool has_init = !mem.inits.empty();
+
+                // 判断能否走轻量 1R1W 统一后端 (emu_mem_sync / emu_mem_async)
+                bool use_simple_1r1w = false;
+                SigBit simple_we_bit;
+                if (!has_init && mem.wr_ports.size() == 1 && mem.rd_ports.size() == 1) {
+                    const MemWr &wr = mem.wr_ports[0];
+                    const MemRd &rd = mem.rd_ports[0];
+                    bool same_clk = (!rd.clk_enable || sigmap(rd.clk) == sigmap(wr.clk));
+                    simple_we_bit = sigmap(wr.en[0]);
+                    bool uniform_we = true;
+                    for (int b = 1; b < wr.en.size(); b++) {
+                        if (sigmap(wr.en[b]) != simple_we_bit) {
+                            uniform_we = false;
+                            break;
+                        }
+                    }
+                    if (same_clk && uniform_we) {
+                        use_simple_1r1w = true;
+                    }
+                }
+
                 int addr_width = 1;
                 while ((1 << addr_width) < mem.size) {
                     addr_width++;
                 }
-
-                ensure_emu_mem_blackbox(design, is_sync_read);
 
                 std::string raw_mem_name = mem.memid.str();
                 if (!raw_mem_name.empty() && raw_mem_name[0] == '\\')
@@ -732,26 +819,100 @@ struct ExtractMemoriesPass : public Pass {
                     inst_id = IdString("\\" + inst_name + "_" + std::to_string(suffix++));
                 }
 
-                IdString cell_type = is_sync_read ? IdString("\\emu_mem_sync") : IdString("\\emu_mem_async");
-                Cell *cell = module->addCell(inst_id, cell_type);
-                cell->setParam(IdString("\\ADDR_WIDTH"), Const(addr_width, 32));
-                cell->setParam(IdString("\\DATA_WIDTH"), Const(mem.width, 32));
-                cell->setParam(IdString("\\DEPTH"), Const(mem.size, 32));
+                if (use_simple_1r1w) {
+                    const MemWr &wr = mem.wr_ports[0];
+                    const MemRd &rd = mem.rd_ports[0];
+                    const bool is_sync_read = rd.clk_enable;
 
-                cell->setPort(IdString("\\clk"), wr.clk);
-                cell->setPort(IdString("\\we"), SigSpec(we_bit));
-                cell->setPort(IdString("\\waddr"), fit_width(wr.addr, addr_width));
-                cell->setPort(IdString("\\wdata"), wr.data);
-                if (is_sync_read) {
-                    cell->setPort(IdString("\\re"), rd.en);
+                    ensure_emu_mem_blackbox(design, is_sync_read);
+                    IdString cell_type = is_sync_read ? IdString("\\emu_mem_sync") : IdString("\\emu_mem_async");
+                    Cell *cell = module->addCell(inst_id, cell_type);
+                    cell->setParam(IdString("\\ADDR_WIDTH"), Const(addr_width, 32));
+                    cell->setParam(IdString("\\DATA_WIDTH"), Const(mem.width, 32));
+                    cell->setParam(IdString("\\DEPTH"), Const(mem.size, 32));
+
+                    cell->setPort(IdString("\\clk"), wr.clk);
+                    cell->setPort(IdString("\\we"), SigSpec(simple_we_bit));
+                    cell->setPort(IdString("\\waddr"), fit_width(wr.addr, addr_width));
+                    cell->setPort(IdString("\\wdata"), wr.data);
+                    if (is_sync_read) {
+                        cell->setPort(IdString("\\re"), rd.en);
+                    }
+                    cell->setPort(IdString("\\raddr"), fit_width(rd.addr, addr_width));
+                    cell->setPort(IdString("\\rdata"), rd.data);
+
+                    log("  Extracted RTL memory %s (%dx%d, 1R1W %s read) -> %s %s\n",
+                        log_id(mem.memid), mem.size, mem.width,
+                        is_sync_read ? "sync" : "async",
+                        log_id(cell_type), log_id(inst_id));
+                } else {
+                    // 通用多端口 / 字节写使能 / 双时钟 / ROM 统一后端 (emu_mem_multi)
+                    ensure_emu_mem_multi_blackbox(design);
+                    Cell *cell = module->addCell(inst_id, IdString("\\emu_mem_multi"));
+
+                    const int num_wr = std::max<int>(1, static_cast<int>(mem.wr_ports.size()));
+                    const int num_rd = static_cast<int>(mem.rd_ports.size());
+
+                    SigSpec wr_clk_bus, wr_en_bus, wr_addr_bus, wr_data_bus;
+                    if (mem.wr_ports.empty()) {
+                        // ROM: 占位写端口永久禁能
+                        wr_clk_bus = SigSpec(State::S0, 1);
+                        wr_en_bus = SigSpec(State::S0, mem.width);
+                        wr_addr_bus = SigSpec(State::S0, addr_width);
+                        wr_data_bus = SigSpec(State::S0, mem.width);
+                    } else {
+                        for (const MemWr &wr : mem.wr_ports) {
+                            wr_clk_bus.append(wr.clk);
+                            wr_en_bus.append(fit_width(wr.en, mem.width));
+                            wr_addr_bus.append(fit_width(wr.addr, addr_width));
+                            wr_data_bus.append(fit_width(wr.data, mem.width));
+                        }
+                    }
+
+                    SigSpec rd_clk_bus, rd_en_bus, rd_addr_bus, rd_data_bus;
+                    Const rd_sync_mask(State::S0, num_rd);
+                    for (int r = 0; r < num_rd; r++) {
+                        const MemRd &rd = mem.rd_ports[r];
+                        rd_sync_mask[r] = rd.clk_enable ? State::S1 : State::S0;
+                        rd_clk_bus.append(rd.clk_enable ? rd.clk : SigSpec(State::S0, 1));
+                        rd_en_bus.append(rd.clk_enable ? rd.en : SigSpec(State::S1, 1));
+                        rd_addr_bus.append(fit_width(rd.addr, addr_width));
+                        rd_data_bus.append(rd.data);
+                    }
+
+                    cell->setParam(IdString("\\ADDR_WIDTH"), Const(addr_width, 32));
+                    cell->setParam(IdString("\\DATA_WIDTH"), Const(mem.width, 32));
+                    cell->setParam(IdString("\\DEPTH"), Const(mem.size, 32));
+                    cell->setParam(IdString("\\NUM_WR"), Const(num_wr, 32));
+                    cell->setParam(IdString("\\NUM_RD"), Const(num_rd, 32));
+                    cell->setParam(IdString("\\RD_SYNC_MASK"), rd_sync_mask);
+                    cell->setParam(IdString("\\HAS_INIT"), Const(has_init ? 1 : 0, 32));
+
+                    if (has_init) {
+                        Const init_data = mem.get_init_data();
+                        for (auto &b : init_data.bits) {
+                            if (b != State::S1) {
+                                b = State::S0;
+                            }
+                        }
+                        cell->setParam(IdString("\\INIT_DATA"), init_data);
+                    }
+
+                    cell->setPort(IdString("\\wr_clk"), wr_clk_bus);
+                    cell->setPort(IdString("\\wr_en"), wr_en_bus);
+                    cell->setPort(IdString("\\wr_addr"), wr_addr_bus);
+                    cell->setPort(IdString("\\wr_data"), wr_data_bus);
+                    cell->setPort(IdString("\\rd_clk"), rd_clk_bus);
+                    cell->setPort(IdString("\\rd_en"), rd_en_bus);
+                    cell->setPort(IdString("\\rd_addr"), rd_addr_bus);
+                    cell->setPort(IdString("\\rd_data"), rd_data_bus);
+
+                    log("  Extracted RTL memory %s (%dx%d, %zuR%zuW%s) -> \\emu_mem_multi %s\n",
+                        log_id(mem.memid), mem.size, mem.width,
+                        mem.rd_ports.size(), mem.wr_ports.size(),
+                        has_init ? ", ROM/init" : "",
+                        log_id(inst_id));
                 }
-                cell->setPort(IdString("\\raddr"), fit_width(rd.addr, addr_width));
-                cell->setPort(IdString("\\rdata"), rd.data);
-
-                log("  Extracted RTL memory %s (%dx%d, %s read) -> %s %s\n",
-                    log_id(mem.memid), mem.size, mem.width,
-                    is_sync_read ? "sync" : "async",
-                    log_id(cell_type), log_id(inst_id));
 
                 mem.remove();
                 extracted_count++;
@@ -762,7 +923,7 @@ struct ExtractMemoriesPass : public Pass {
     }
 } ExtractMemoriesPass;
 
-// Yosys Pass: 为async2sync产生的内部DFF状态wire分配稳定公共名，供gtech与AIG共用
+// Yosys Pass: 为内部匿名DFF状态wire分配稳定公共名，供gtech与AIG共用
 struct ExposeLatchesPass : public Pass {
     ExposeLatchesPass() : Pass("expose_latches", "Assign deterministic public names to internal DFF Q wires") { }
 
@@ -937,7 +1098,22 @@ struct WriteSignalMapPass : public Pass {
         std::string json_filename = args[1];
         std::string aig_filename = (args.size() >= 3) ? args[2] : "";
 
+        RTLIL::Module *top = design->top_module();
+        if (top != nullptr && !top->get_bool_attribute(ID::blackbox)) {
+            SignalMapper mapper(top);
+            mapper.record_rtl_names();
+            mapper.build_aig();
+            mapper.export_json(json_filename);
+            if (!aig_filename.empty()) {
+                mapper.export_aiger(aig_filename);
+            }
+            return;
+        }
+
         for (auto module : design->selected_modules()) {
+            if (module->get_bool_attribute(ID::blackbox))
+                continue;
+
             SignalMapper mapper(module);
 
             mapper.record_rtl_names();

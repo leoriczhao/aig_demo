@@ -20,6 +20,7 @@
  *   end
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,7 @@
 /* 配置 */
 #define MAX_SIGNALS 2048
 #define MAX_NAME_LEN 512
+#define MAX_CLOCKS 64
 
 /* 全局状态 */
 static vpiHandle signal_handles[MAX_SIGNALS];
@@ -38,7 +40,9 @@ static int num_signals = 0;
 
 static FILE* trace_file = NULL;
 static PLI_INT64 current_time = 0;
-static int last_clk_value = 0;
+static int last_clk_values[MAX_CLOCKS];
+static int num_clocks = 0;
+static int sample_both_edges = 0;
 static int initialized = 0;
 static int pending_ro_sample = 0;
 static PLI_INT64 tick_period = 0;
@@ -47,6 +51,55 @@ static PLI_INT64 sample_index = 0;
 
 static void schedule_readonly_sample(void);
 static void schedule_next_tick(void);
+
+/**
+ * 解析 VPI 信号句柄，兼容 Yosys flatten 后带点/方括号的转义标识符（如 testbench.dut.\u_core0.pc）
+ */
+static vpiHandle resolve_vpi_handle(const char* probe_name) {
+    vpiHandle handle = vpi_handle_by_name((char*)probe_name, NULL);
+    if (handle != NULL) {
+        return handle;
+    }
+
+    /* 尝试在每个 '.' 位置把剩余后缀作为 Verilog 转义标识符 \<rest> 查找 */
+    const char* p = strchr(probe_name, '.');
+    while (p != NULL) {
+        size_t prefix_len = (size_t)(p - probe_name + 1);
+        const char* rest = p + 1;
+        if (rest[0] != '\0' && rest[0] != '\\' && prefix_len + strlen(rest) + 2 < MAX_NAME_LEN) {
+            char escaped[MAX_NAME_LEN];
+            memcpy(escaped, probe_name, prefix_len);
+            escaped[prefix_len] = '\\';
+            strcpy(escaped + prefix_len + 1, rest);
+            handle = vpi_handle_by_name(escaped, NULL);
+            if (handle != NULL) {
+                return handle;
+            }
+        }
+        p = strchr(p + 1, '.');
+    }
+
+    /* 兜底：子模块内黑盒实例经 flatten 后实例名含点（如 testbench.dut.\u_exec.u_dsp 的端口 y） */
+    const char* last_dot = strrchr(probe_name, '.');
+    if (last_dot != NULL && last_dot > probe_name) {
+        size_t parent_len = (size_t)(last_dot - probe_name);
+        const char* leaf = last_dot + 1;
+        if (parent_len < MAX_NAME_LEN && leaf[0] != '\0') {
+            char parent_path[MAX_NAME_LEN];
+            memcpy(parent_path, probe_name, parent_len);
+            parent_path[parent_len] = '\0';
+            vpiHandle parent_h = resolve_vpi_handle(parent_path);
+            if (parent_h != NULL) {
+                handle = vpi_handle_by_name((char*)leaf, parent_h);
+                if (handle != NULL) {
+                    return handle;
+                }
+            }
+        }
+    }
+
+    return NULL;
+}
 
 /**
  * 从配置文件加载需要采集的信号列表
@@ -79,7 +132,7 @@ static int load_signal_list(const char* config_file) {
         }
 
         /* 获取信号句柄 */
-        vpiHandle handle = vpi_handle_by_name(probe_name, NULL);
+        vpiHandle handle = resolve_vpi_handle(probe_name);
         if (handle == NULL) {
             vpi_printf("WARNING: Signal not found: %s\n", probe_name);
             continue;
@@ -228,9 +281,12 @@ static void schedule_readonly_sample(void) {
 }
 
 /**
- * 时钟变化回调
+ * 时钟变化回调（支持单时钟上升沿模式与多时钟/双边沿事件驱动模式）
  */
 static PLI_INT32 clock_callback(p_cb_data cb_data) {
+    int clk_idx = (int)(intptr_t)cb_data->user_data;
+    if (clk_idx < 0 || clk_idx >= num_clocks) return 0;
+
     /* 获取当前仿真时间 */
     s_vpi_time time_s;
     time_s.type = vpiSimTime;
@@ -242,47 +298,91 @@ static PLI_INT32 clock_callback(p_cb_data cb_data) {
     clk_value.format = vpiIntVal;
     vpi_get_value(cb_data->obj, &clk_value);
 
-    /* 检测上升沿：预约在 ReadOnlySynch 阶段采样，等待寄存器 NBA 更新完成 */
-    if (clk_value.value.integer == 1 && last_clk_value == 0) {
-        schedule_readonly_sample();
+    int cur_val = clk_value.value.integer;
+    int prev_val = last_clk_values[clk_idx];
+
+    if (sample_both_edges) {
+        if (cur_val != prev_val) {
+            schedule_readonly_sample();
+        }
+    } else {
+        /* 传统单时钟上升沿模式 */
+        if (cur_val == 1 && prev_val == 0) {
+            schedule_readonly_sample();
+        }
     }
 
-    last_clk_value = clk_value.value.integer;
+    last_clk_values[clk_idx] = cur_val;
 
     return 0;
 }
 
 /**
- * 注册时钟边沿监听
+ * 注册时钟边沿监听（支持逗号分隔的多时钟列表，如 "testbench.clk_fast,testbench.clk_slow"）
  */
-static int register_clock_callback(const char* clk_name) {
-    vpiHandle clk_handle = vpi_handle_by_name((PLI_BYTE8*)clk_name, NULL);
-    if (clk_handle == NULL) {
-        vpi_printf("ERROR: Clock signal not found: %s\n", clk_name);
+static int register_clock_callbacks(const char* clk_list) {
+    char buf[MAX_NAME_LEN];
+    strncpy(buf, clk_list, MAX_NAME_LEN - 1);
+    buf[MAX_NAME_LEN - 1] = '\0';
+
+    num_clocks = 0;
+    char* token = strtok(buf, ",");
+    while (token != NULL && num_clocks < MAX_CLOCKS) {
+        while (*token == ' ' || *token == '\t') token++;
+        char* end = token + strlen(token);
+        while (end > token && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
+        if (*token == '\0') {
+            token = strtok(NULL, ",");
+            continue;
+        }
+
+        vpiHandle clk_handle = vpi_handle_by_name((PLI_BYTE8*)token, NULL);
+        if (clk_handle == NULL) {
+            vpi_printf("ERROR: Clock signal not found: %s\n", token);
+            return 0;
+        }
+
+        s_vpi_value init_val;
+        init_val.format = vpiIntVal;
+        vpi_get_value(clk_handle, &init_val);
+        last_clk_values[num_clocks] = init_val.value.integer;
+
+        s_cb_data cb_data;
+        s_vpi_time time_s;
+        s_vpi_value value_s;
+
+        time_s.type = vpiSuppressTime;
+        value_s.format = vpiSuppressVal;
+
+        cb_data.reason = cbValueChange;
+        cb_data.cb_rtn = clock_callback;
+        cb_data.obj = clk_handle;
+        cb_data.time = &time_s;
+        cb_data.value = &value_s;
+        cb_data.user_data = (PLI_BYTE8*)(intptr_t)num_clocks;
+
+        vpiHandle cb_handle = vpi_register_cb(&cb_data);
+        if (cb_handle == NULL) {
+            vpi_printf("ERROR: Failed to register clock callback on: %s\n", token);
+            return 0;
+        }
+
+        vpi_printf("Registered clock callback on: %s\n", token);
+        num_clocks++;
+        token = strtok(NULL, ",");
+    }
+
+    if (num_clocks == 0) {
+        vpi_printf("ERROR: No valid clock signal specified\n");
         return 0;
     }
 
-    s_cb_data cb_data;
-    s_vpi_time time_s;
-    s_vpi_value value_s;
-
-    time_s.type = vpiSuppressTime;
-    value_s.format = vpiSuppressVal;
-
-    cb_data.reason = cbValueChange;
-    cb_data.cb_rtn = clock_callback;
-    cb_data.obj = clk_handle;
-    cb_data.time = &time_s;
-    cb_data.value = &value_s;
-    cb_data.user_data = NULL;
-
-    vpiHandle cb_handle = vpi_register_cb(&cb_data);
-    if (cb_handle == NULL) {
-        vpi_printf("ERROR: Failed to register clock callback\n");
-        return 0;
+    /* 多时钟或两阶段事件驱动模式监听双边沿，保证 posedge/negedge 与多时钟交错精确采样 */
+    sample_both_edges = (num_clocks > 1 || checkpoint_interval > 1) ? 1 : 0;
+    if (sample_both_edges) {
+        vpi_printf("Event-driven multi/dual-edge clock sampling enabled (%d clock(s), checkpoint_interval=%d)\n",
+                   num_clocks, checkpoint_interval);
     }
-
-    vpi_printf("Registered clock callback on: %s\n", clk_name);
     return 1;
 }
 
@@ -396,7 +496,7 @@ static PLI_INT32 trace_init_calltf(PLI_BYTE8* user_data) {
 
     /* 仅在非独立 tick 模式下注册时钟边沿回调 */
     if (tick_period <= 0) {
-        if (!register_clock_callback(clk_name)) {
+        if (!register_clock_callbacks(clk_name)) {
             fclose(trace_file);
             trace_file = NULL;
             return 0;

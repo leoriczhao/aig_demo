@@ -25,14 +25,13 @@ opt
 # 可选：自动从纯 RTL 抽取 Memory 为统一接口黑盒 (emu_mem_sync / emu_mem_async)
 ${EXTRACT_MEMORIES_CMDS}
 
-# 将异步复位DFF转换为同步DFF，并合法化为纯边沿触发DFF
-async2sync
+# 合法化为标准边沿触发/异步复位DFF原语 (保留真实异步复位语义，支持门控/分频时钟在复位期间静止)
 techmap
 opt
-dfflegalize -cell $_DFF_P_ 01 -cell $_DFF_N_ 01
+dfflegalize -cell $_DFF_P_ 01 -cell $_DFF_N_ 01 -cell $_DFF_PP0_ 01 -cell $_DFF_PP1_ 01 -cell $_DFF_PN0_ 01 -cell $_DFF_PN1_ 01 -cell $_DFF_NP0_ 01 -cell $_DFF_NP1_ 01 -cell $_DFF_NN0_ 01 -cell $_DFF_NN1_ 01
 opt -nodffe -nosdff
 
-# 给async2sync产生的内部DFF状态线分配稳定的公共名，确保emu/gtech与AIG共享同一批寄存器名
+# 给内部匿名DFF状态线分配稳定的公共名，确保emu/gtech与AIG共享同一批寄存器名
 expose_latches
 
 # 若存在黑盒/统一Memory接口，先输出保留黑盒实例的 emu 网表 (框架+DUT上板/仿真用)

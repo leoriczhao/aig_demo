@@ -51,6 +51,7 @@ class PipelineConfig:
     tick_period: int = 0
     checkpoint_interval: int = 1
     replay_threads: int = 0
+    clocks: str = "clk"
     target_signals: Optional[str] = None
 
     # 黑盒 / emu_framework 统一存储后端配置
@@ -323,6 +324,7 @@ class FullVisionPipeline:
             for default_mem in [
                 PROJECT_ROOT / "emu_framework" / "mem" / "emu_mem_sync.v",
                 PROJECT_ROOT / "emu_framework" / "mem" / "emu_mem_async.v",
+                PROJECT_ROOT / "emu_framework" / "mem" / "emu_mem_multi.v",
             ]:
                 if default_mem.exists() and default_mem not in emu_framework_files:
                     emu_framework_files.append(default_mem)
@@ -417,7 +419,7 @@ class FullVisionPipeline:
             replayer_binary=binary,
             sparse_trace=self.config.sparse_trace_file,
             full_trace=self.config.trace_file,
-            clk_name="clk",
+            clk_name=self.config.clocks,
             threads=self.config.replay_threads,
         )
 
@@ -565,6 +567,8 @@ def main():
                         help="Checkpoint interval in ticks/cycles (e.g. 64 enables two-stage Verilator replay)")
     parser.add_argument("--replay-threads", type=int, default=0,
                         help="Worker threads for Stage 1 Verilator state replay (0 = auto)")
+    parser.add_argument("--clocks", default="clk",
+                        help="Comma-separated primary clock signal names for Stage 1 replay (default: clk)")
     parser.add_argument("--signals",
                         help="Comma-separated RTL signal names for Stage 2 on-demand completion")
     parser.add_argument("--blackbox-stub", action="append", default=[],
@@ -595,6 +599,7 @@ def main():
         tick_period=args.tick_period,
         checkpoint_interval=args.checkpoint_interval,
         replay_threads=args.replay_threads,
+        clocks=args.clocks,
         target_signals=args.signals,
         blackbox_stubs=blackbox_stubs,
         framework_sources=framework_sources,

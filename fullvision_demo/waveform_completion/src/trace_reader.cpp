@@ -175,18 +175,63 @@ std::optional<std::string> TraceReader::resolve_signal_name( const std::string& 
     }
   }
 
-  // 2. Hierarchical suffix match: "<prefix>.<rtl_name>"
+  // 2. Detect common DUT instance prefix (e.g. "testbench.dut.") from top-level signals
+  size_t min_dots = std::string::npos;
+  std::string dut_prefix;
+  for ( const auto& sig : signals_ )
+  {
+    size_t dots = 0;
+    for ( char c : sig.name )
+    {
+      if ( c == '.' )
+      {
+        ++dots;
+      }
+    }
+    if ( dots == 0 )
+    {
+      dut_prefix.clear();
+      break;
+    }
+    if ( min_dots == std::string::npos || dots < min_dots )
+    {
+      min_dots = dots;
+      const size_t last_dot = sig.name.rfind( '.' );
+      dut_prefix = ( last_dot != std::string::npos ) ? sig.name.substr( 0, last_dot + 1 ) : "";
+    }
+  }
+  if ( !dut_prefix.empty() )
+  {
+    const std::string candidate = dut_prefix + rtl_name;
+    for ( const auto& sig : signals_ )
+    {
+      if ( sig.name == candidate )
+      {
+        return sig.name;
+      }
+    }
+  }
+
+  // 3. Hierarchical suffix match: "<prefix>.<rtl_name>" (prefer shortest match)
   const std::string suffix = "." + rtl_name;
+  std::optional<std::string> best_match;
   for ( const auto& sig : signals_ )
   {
     if ( sig.name.size() > suffix.size() &&
          sig.name.compare( sig.name.size() - suffix.size(), suffix.size(), suffix ) == 0 )
     {
-      return sig.name;
+      if ( !best_match.has_value() || sig.name.size() < best_match->size() )
+      {
+        best_match = sig.name;
+      }
     }
   }
+  if ( best_match.has_value() )
+  {
+    return best_match;
+  }
 
-  // 3. Fallback: inspect first cycle keys if header was omitted
+  // 4. Fallback: inspect first cycle keys if header was omitted
   if ( !cycles_.empty() )
   {
     const auto& vals = cycles_.front().values;
@@ -200,8 +245,15 @@ std::optional<std::string> TraceReader::resolve_signal_name( const std::string& 
       if ( key.size() > suffix.size() &&
            key.compare( key.size() - suffix.size(), suffix.size(), suffix ) == 0 )
       {
-        return key;
+        if ( !best_match.has_value() || key.size() < best_match->size() )
+        {
+          best_match = key;
+        }
       }
+    }
+    if ( best_match.has_value() )
+    {
+      return best_match;
     }
   }
 

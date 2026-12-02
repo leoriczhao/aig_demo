@@ -79,6 +79,65 @@ class TestVCDComparator(VCDTestCase):
         golden = self.write_vcd("golden.vcd", "11110000")
         self.assertEqual(VCDComparator().compare(golden, self.tmp / "nope.vcd"), -1)
 
+    def test_hierarchical_scopes_and_aliases_match(self):
+        golden_vcd = self.tmp / "hier_golden.vcd"
+        golden_vcd.write_text(
+            "$timescale 1ps $end\n"
+            "$scope module testbench $end\n"
+            "$scope module dut $end\n"
+            "$var wire 1 ! clk $end\n"
+            "$scope module u_core0 $end\n"
+            "$var wire 1 ! clk $end\n"
+            "$var wire 8 \" acc [7:0] $end\n"
+            "$upscope $end\n"
+            "$scope module u_core1 $end\n"
+            "$var wire 8 # acc [7:0] $end\n"
+            "$upscope $end\n"
+            "$upscope $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n"
+            "0!\n"
+            "b00000001 \"\n"
+            "b00000010 #\n"
+            "#5000\n"
+            "1!\n"
+            "b00000101 \"\n"
+            "b10100101 #\n"
+        )
+        completed_vcd = self.tmp / "hier_completed.vcd"
+        completed_vcd.write_text(
+            "$timescale 1ps $end\n"
+            "$scope module dut $end\n"
+            "$var wire 1 ! clk $end\n"
+            "$scope module u_core0 $end\n"
+            "$var wire 1 \" clk $end\n"
+            "$var wire 8 # acc $end\n"
+            "$upscope $end\n"
+            "$scope module u_core1 $end\n"
+            "$var wire 8 $ acc $end\n"
+            "$upscope $end\n"
+            "$upscope $end\n"
+            "$enddefinitions $end\n"
+            "#0\n"
+            "0!\n"
+            "0\"\n"
+            "b00000001 #\n"
+            "b00000010 $\n"
+            "#5000\n"
+            "1!\n"
+            "1\"\n"
+            "b00000101 #\n"
+            "b10100101 $\n"
+        )
+        comparator = VCDComparator()
+        self.assertEqual(comparator.compare(golden_vcd, completed_vcd), 0)
+        parser = VCDParser(golden_vcd)
+        self.assertTrue(parser.parse())
+        self.assertEqual(parser.get_signal_value("u_core0.acc", 5000), "00000101")
+        self.assertEqual(parser.get_signal_value("u_core1.acc", 5000), "10100101")
+        self.assertEqual(parser.get_signal_value("u_core0.clk", 5000), "1")
+
 
 if __name__ == "__main__":
     unittest.main()

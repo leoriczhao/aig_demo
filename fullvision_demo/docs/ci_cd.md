@@ -46,8 +46,10 @@ scripts/ci_integration.sh ci_output        # 用 simple_alu 跑真实流水线
 构建产物（`signal_mapper.so`、`trace_collector.vpi`、`waveform_completion`）和流水线输出会作为
 artifact 上传，保留 14 天。
 
-> 集成测试默认使用 `designs/simple_alu`（耗时 <1s）；`designs/mini_cpu` 与 `designs/auto_mem_demo`
-> 也已支持通过 `orchestrator/pipeline.py` 跑完整两阶段流程。
+> 集成测试默认使用 `designs/simple_alu`（耗时 <1s）；`designs/mini_cpu`、`designs/auto_mem_demo`、
+> `designs/hier_dual_core`、`designs/multi_clock_demo`、`designs/multi_port_mem_ip_demo` 均支持通过
+> `orchestrator/pipeline.py` 跑完整两阶段流程；多 FPGA 方案 B 压测见 `orchestrator/multi_fpga_pipeline.py`
+> 与 `designs/multi_fpga_stress`。
 
 ## 发布流程
 

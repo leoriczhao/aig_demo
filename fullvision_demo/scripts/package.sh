@@ -22,6 +22,9 @@ binaries=(
 if [ -x "$PROJECT_DIR/build/waveform_completion" ]; then
     binaries+=(build/waveform_completion)
 fi
+if [ -x "$PROJECT_DIR/build/multi_fpga_completion" ]; then
+    binaries+=(build/multi_fpga_completion)
+fi
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"

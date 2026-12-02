@@ -103,7 +103,7 @@ module testbench;
 
         @(negedge clk);
         cmd_valid = 0;
-        #30;
+        #31;
 
 `ifdef TRACE_SIGNAL_LIST
         $trace_finish;

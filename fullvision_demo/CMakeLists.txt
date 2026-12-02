@@ -52,3 +52,21 @@ target_link_libraries(waveform_completion PRIVATE
 set_target_properties(waveform_completion PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/build
 )
+
+# 多 FPGA Stage 2 模块级 AIG 波形补全模块 (64-bit 字并行 + Tarjan SCC 不动点 + 窗口并行 VCD)
+add_executable(multi_fpga_completion
+    waveform_completion/src/multi_fpga_main.cpp
+)
+
+target_include_directories(multi_fpga_completion PRIVATE
+    waveform_completion/include
+)
+
+target_link_libraries(multi_fpga_completion PRIVATE
+    nlohmann_json::nlohmann_json
+    pthread
+)
+
+set_target_properties(multi_fpga_completion PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/build
+)

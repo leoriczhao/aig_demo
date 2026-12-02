@@ -31,9 +31,56 @@
 
 #include <ctime>
 #include <iostream>
+#include <map>
 
 namespace fullvision
 {
+
+namespace
+{
+
+struct ScopeNode
+{
+  std::vector<std::pair<std::string, const VCDSignalDecl*>> vars;
+  std::map<std::string, ScopeNode> children;
+};
+
+void insert_signal_into_tree( ScopeNode& root, const VCDSignalDecl& decl )
+{
+  ScopeNode* cur = &root;
+  size_t pos = 0;
+  while ( true )
+  {
+    const size_t dot = decl.name.find( '.', pos );
+    if ( dot == std::string::npos )
+    {
+      cur->vars.emplace_back( decl.name.substr( pos ), &decl );
+      break;
+    }
+    const std::string seg = decl.name.substr( pos, dot - pos );
+    if ( !seg.empty() )
+    {
+      cur = &cur->children[seg];
+    }
+    pos = dot + 1;
+  }
+}
+
+void write_scope_tree( std::ofstream& out, const std::string& name, const ScopeNode& node )
+{
+  out << "$scope module " << name << " $end\n";
+  for ( const auto& kv : node.vars )
+  {
+    out << "$var wire " << kv.second->width << " " << kv.second->id << " " << kv.first << " $end\n";
+  }
+  for ( const auto& child : node.children )
+  {
+    write_scope_tree( out, child.first, child.second );
+  }
+  out << "$upscope $end\n";
+}
+
+} /* namespace */
 
 bool VCDWriter::open( const std::string& filename )
 {
@@ -87,14 +134,14 @@ void VCDWriter::write_header( const std::string& scope_name, const std::string& 
   out_ << "   FullVision Demo 1.0\n";
   out_ << "$end\n";
   out_ << "$timescale " << timescale << " $end\n";
-  out_ << "$scope module " << scope_name << " $end\n";
 
+  ScopeNode root;
   for ( const auto& sig : signals_ )
   {
-    out_ << "$var wire " << sig.width << " " << sig.id << " " << sig.name << " $end\n";
+    insert_signal_into_tree( root, sig );
   }
+  write_scope_tree( out_, scope_name, root );
 
-  out_ << "$upscope $end\n";
   out_ << "$enddefinitions $end\n";
   header_written_ = true;
 }
