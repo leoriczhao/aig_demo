@@ -776,7 +776,7 @@ struct ExtractMemoriesPass : public Pass {
                     for (size_t w = 0; w < mem.wr_ports.size(); w++) {
                         if (w < mem.rd_ports[r].transparency_mask.size() &&
                             mem.rd_ports[r].transparency_mask[w]) {
-                            mem.emulate_transparency(static_cast<int>(r), static_cast<int>(w), &initvals);
+                            mem.emulate_transparency(static_cast<int>(w), static_cast<int>(r), &initvals);
                         }
                     }
                 }

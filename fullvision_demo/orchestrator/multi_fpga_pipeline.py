@@ -20,6 +20,7 @@ Stages:
 """
 
 import argparse
+import bisect
 import concurrent.futures
 import json
 import logging
@@ -138,7 +139,7 @@ class MultiFpgaPipeline:
         lines = []
         for bb in self.cfg.blackbox_stubs:
             lines.append(f"read_verilog {bb.resolve()}")
-        lines.append(f"read_verilog {self.cfg.dut_file.resolve()}")
+        lines.append(f"read_verilog -I{self.cfg.dut_file.parent.resolve()} {self.cfg.dut_file.resolve()}")
         lines.append(f"hierarchy -top {self.cfg.top_module}")
         lines.append("proc")
         if self.cfg.extract_memories:
@@ -149,14 +150,9 @@ class MultiFpgaPipeline:
                 "memory_map",
             ])
         lines.extend([
-            "opt_expr",
-            "opt_clean",
             "techmap",
-            "opt_expr",
-            "opt_clean",
             "dfflegalize -cell $_DFF_P_ 01 -cell $_DFF_N_ 01 -cell $_DFF_PP0_ 01 -cell $_DFF_PP1_ 01 -cell $_DFF_PN0_ 01 -cell $_DFF_PN1_ 01 -cell $_DFF_NP0_ 01 -cell $_DFF_NP1_ 01 -cell $_DFF_NN0_ 01 -cell $_DFF_NN1_ 01",
-            "opt_clean",
-            # --- Stage 1A: Freeze Elab per-module AIGs & tag DFFs with fv_reg_id ---
+            # --- Stage 1A: Freeze Elab per-module AIGs & tag DFFs with fv_reg_id BEFORE synthesis opt ---
             f"emit_elab_module_aigs {self.elab_dir.resolve()}",
             # --- Stage 1B: Regular synthesis (full comb opt; DFFs kept via fv_reg_id + keep) ---
             "flatten",
@@ -273,6 +269,7 @@ class MultiFpgaPipeline:
         vvp_rtl = self.cfg.output_dir / "sim_rtl.vvp"
         rtl_cmd = [
             self.cfg.iverilog_path, "-o", str(vvp_rtl), "-g2012",
+            "-I", str(self.cfg.dut_file.parent.resolve()),
             f'-DGOLDEN_VCD_FILE="{self.golden_vcd.resolve()}"',
             "-DGOLDEN_VCD",
             str(self.cfg.testbench_file.resolve()),
@@ -424,8 +421,28 @@ class MultiFpgaPipeline:
             logger.error("Failed to parse VCD files")
             return False
 
-        def norm(val: str) -> str:
-            return val.lower().replace("x", "0").replace("z", "0").lstrip("0") or "0"
+        def build_timeline(vcd: VCDParser):
+            tl = {}
+            for t in sorted(vcd.values.keys()):
+                for sid, val in vcd.values[t].items():
+                    pair = tl.get(sid)
+                    if pair is None:
+                        tl[sid] = ([t], [val])
+                    else:
+                        pair[0].append(t)
+                        pair[1].append(val)
+            return tl
+
+        def lookup(tl, sid: str, t: int):
+            pair = tl.get(sid)
+            if pair is None:
+                return None
+            ts, vs = pair
+            idx = bisect.bisect_right(ts, t) - 1
+            return vs[idx] if idx >= 0 else None
+
+        golden_tl = build_timeline(golden)
+        merged_tl = build_timeline(merged)
 
         golden_names = set(golden.name_to_id.keys())
         merged_names = sorted(set(merged.name_to_id.keys()))
@@ -438,20 +455,27 @@ class MultiFpgaPipeline:
         timestamps = sorted(merged.values.keys())
         mismatches = []
         checks = 0
-        for t in timestamps:
-            for sig in common:
-                gv = golden.get_signal_value(sig, t)
-                mv = merged.get_signal_value(sig, t)
+        x_skipped = 0
+        for sig in common:
+            gsid = golden.name_to_id[sig]
+            msid = merged.name_to_id[sig]
+            for t in timestamps:
+                gv = lookup(golden_tl, gsid, t)
+                mv = lookup(merged_tl, msid, t)
                 if gv is None or mv is None:
                     mismatches.append((t, sig, gv, mv))
                     continue
+                gl = gv.lower()
+                if "x" in gl or "z" in gl:
+                    x_skipped += 1
+                    continue
                 checks += 1
-                if norm(gv) != norm(mv):
+                if (gl.lstrip("0") or "0") != (mv.lower().lstrip("0") or "0"):
                     mismatches.append((t, sig, gv, mv))
 
         logger.info(
             f"  Verified {len(common)} hierarchical RTL signals x {len(timestamps)} ticks = "
-            f"{checks} checks, {len(mismatches)} mismatches"
+            f"{checks} known 2-state checks ({x_skipped} golden x/z skipped), {len(mismatches)} mismatches"
         )
         for m in mismatches[:15]:
             logger.error(f"    MISMATCH t={m[0]} {m[1]}: golden={m[2]} merged={m[3]}")

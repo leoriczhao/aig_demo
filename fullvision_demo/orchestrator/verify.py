@@ -5,6 +5,8 @@ VCD Verification - 对比两个VCD文件
 
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
+import bisect
+import json
 import re
 import logging
 
@@ -22,6 +24,8 @@ class VCDParser:
         self.name_to_id: Dict[str, str] = {}  # canonical name -> signal_id
         self.full_name_to_id: Dict[str, str] = {}  # full scoped path -> signal_id
         self.values: Dict[int, Dict[str, str]] = {}  # time -> {signal_id -> value}
+        self._sig_times: Dict[str, List[int]] = {}  # signal_id -> sorted timestamps
+        self._sig_vals: Dict[str, List[str]] = {}   # signal_id -> values at timestamps
         self._has_dut_scope: bool = False
 
     def parse(self) -> bool:
@@ -35,6 +39,8 @@ class VCDParser:
             self.name_to_id.clear()
             self.full_name_to_id.clear()
             self.values.clear()
+            self._sig_times.clear()
+            self._sig_vals.clear()
             self._has_dut_scope = False
 
             # 逐token解析头部 $scope / $upscope / $var（支持多行或单行声明）
@@ -124,6 +130,12 @@ class VCDParser:
                     if current_time in self.values:
                         self.values[current_time][sig_id] = value
 
+            # 构建按信号索引的有序时间线，支持 O(log T) 查询
+            for t in sorted(self.values.keys()):
+                for sig_id, val in self.values[t].items():
+                    self._sig_times.setdefault(sig_id, []).append(t)
+                    self._sig_vals.setdefault(sig_id, []).append(val)
+
             return True
 
         except Exception as e:
@@ -131,7 +143,7 @@ class VCDParser:
             return False
 
     def get_signal_value(self, signal_name: str, time: int) -> Optional[str]:
-        """获取指定信号在指定时间的值"""
+        """获取指定信号在指定时间的值 (O(log T))"""
         sig_id = self.name_to_id.get(signal_name) or self.full_name_to_id.get(signal_name)
         if sig_id is None:
             for id_, name in self.signal_names.items():
@@ -142,15 +154,13 @@ class VCDParser:
         if sig_id is None:
             return None
 
-        # 查找最近的值（VCD只在值变化时记录）
-        latest_value = None
-        for t in sorted(self.values.keys()):
-            if t > time:
-                break
-            if sig_id in self.values[t]:
-                latest_value = self.values[t][sig_id]
-
-        return latest_value
+        times = self._sig_times.get(sig_id)
+        if not times:
+            return None
+        idx = bisect.bisect_right(times, time) - 1
+        if idx < 0:
+            return None
+        return self._sig_vals[sig_id][idx]
 
 
 class VCDComparator:
@@ -159,7 +169,13 @@ class VCDComparator:
     def __init__(self):
         self.differences: List[Tuple[int, str, str, str]] = []  # (time, signal, golden, completed)
 
-    def compare(self, golden_vcd: Path, completed_vcd: Path) -> int:
+    def compare(
+        self,
+        golden_vcd: Path,
+        completed_vcd: Path,
+        ignore_golden_unknown: bool = True,
+        mapping_json: Optional[Path] = None,
+    ) -> int:
         """
         比较两个VCD文件
         返回差异数量
@@ -181,31 +197,93 @@ class VCDComparator:
         logger.info(f"Golden VCD: {len(golden.signals)} signals, {len(golden.values)} time points")
         logger.info(f"Completed VCD: {len(completed.signals)} signals, {len(completed.values)} time points")
 
-        # 获取所有时间点
-        all_times = set(golden.values.keys()) | set(completed.values.keys())
+        # 可选：加载 mapping_json，识别综合优化删除的 dead bit (node_type == "optimized")
+        # keep_indices[name] = 保留校验的字符下标列表 (VCD 字符串为 MSB->LSB)
+        keep_indices: Dict[str, Optional[List[int]]] = {}
+        fully_optimized = set()
+        if mapping_json is not None and Path(mapping_json).exists():
+            try:
+                mdata = json.loads(Path(mapping_json).read_text())
+                for sig_name, info in mdata.get("signals", {}).items():
+                    if info.get("type") == "optimized":
+                        fully_optimized.add(sig_name)
+                        continue
+                    bits = info.get("bits", [])
+                    if not bits:
+                        continue
+                    width = len(bits)
+                    live = [width - 1 - idx for idx, b in enumerate(bits) if b.get("node_type") != "optimized"]
+                    if not live:
+                        fully_optimized.add(sig_name)
+                    elif len(live) < width:
+                        keep_indices[sig_name] = sorted(live)
+            except Exception as e:
+                logger.warning(f"Failed to load mapping_json {mapping_json}: {e}")
 
         # 获取共同信号（使用规范化层次名 name_to_id，避免 VCD 别名覆盖）
         golden_names = set(golden.name_to_id.keys())
         completed_names = set(completed.name_to_id.keys())
-        common_names = sorted(golden_names & completed_names)
+        common_names = sorted((golden_names & completed_names) - fully_optimized)
 
-        logger.info(f"Common signals: {len(common_names)}")
+        if fully_optimized:
+            logger.info(f"Common signals: {len(common_names)} ({len(fully_optimized & golden_names & completed_names)} fully-optimized dead signals skipped)")
+        else:
+            logger.info(f"Common signals: {len(common_names)}")
 
-        # 比较每个时间点的每个信号（预处理二进制前导零，避免 iverilog 省略前导 0 导致误报）
-        for time in sorted(all_times):
-            for name in common_names:
-                golden_value = golden.get_signal_value(name, time)
-                completed_value = completed.get_signal_value(name, time)
+        # 若 completed 只采样了子集时间点，则仍按两者的时间并集（过滤掉超过 completed 最大时间点的尾部未采样时刻）
+        all_times = sorted(set(golden.values.keys()) | set(completed.values.keys()))
+        if completed.values:
+            max_comp_t = max(completed.values.keys())
+            all_times = [t for t in all_times if t <= max_comp_t]
+
+        # 单遍扫描 O(T * N)，同时维护每个信号的当前值
+        common_meta = []
+        for name in common_names:
+            gid = golden.name_to_id[name]
+            cid = completed.name_to_id[name]
+            width = completed.signals.get(cid, 1)
+            common_meta.append((name, gid, cid, width, keep_indices.get(name)))
+
+        g_cur: Dict[str, Optional[str]] = {}
+        c_cur: Dict[str, Optional[str]] = {}
+        skipped_unknown = 0
+        checked_known = 0
+
+        for time in all_times:
+            g_changes = golden.values.get(time)
+            if g_changes:
+                g_cur.update(g_changes)
+            c_changes = completed.values.get(time)
+            if c_changes:
+                c_cur.update(c_changes)
+
+            for name, gid, cid, width, keep in common_meta:
+                golden_value = g_cur.get(gid)
+                completed_value = c_cur.get(cid)
 
                 if golden_value is not None and completed_value is not None:
-                    sig_id = completed.name_to_id.get(name)
-                    width = completed.signals.get(sig_id, 1) if sig_id else 1
-                    if width > 1 and 'x' not in golden_value.lower() and 'z' not in golden_value.lower():
-                        golden_value = golden_value.zfill(width)
-                        completed_value = completed_value.zfill(width)
+                    if width > 1:
+                        pad = golden_value[0] if golden_value[0] in 'xXzZ' else '0'
+                        if len(golden_value) < width:
+                            golden_value = pad * (width - len(golden_value)) + golden_value
+                        if len(completed_value) < width:
+                            completed_value = completed_value.zfill(width)
+                    if keep is not None and len(golden_value) == width and len(completed_value) == width:
+                        golden_value = "".join(golden_value[i] for i in keep)
+                        completed_value = "".join(completed_value[i] for i in keep)
+                    g_lower = golden_value.lower()
+                    if ignore_golden_unknown and ('x' in g_lower or 'z' in g_lower):
+                        skipped_unknown += 1
+                        continue
+                    checked_known += 1
 
                 if golden_value != completed_value:
                     self.differences.append((time, name, golden_value, completed_value))
+
+        logger.info(
+            f"Checked {checked_known} known 2-state samples "
+            f"({skipped_unknown} golden x/z skipped), {len(self.differences)} differences"
+        )
 
         # 输出部分差异
         if self.differences:

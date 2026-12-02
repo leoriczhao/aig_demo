@@ -46,9 +46,9 @@ scripts/ci_integration.sh ci_output        # 用 simple_alu 跑真实流水线
 构建产物（`signal_mapper.so`、`trace_collector.vpi`、`waveform_completion`）和流水线输出会作为
 artifact 上传，保留 14 天。
 
-> 集成测试默认使用 `designs/simple_alu`（耗时 <1s）；通用全特性基准电路为 `designs/rv32_soc`
-> （模块化 RV32I SoC，自带斐波那契 + SRAM + 门控双定时器固件），同时支持单 FPGA
-> (`orchestrator/pipeline.py`) 与多 FPGA 方案 B (`orchestrator/multi_fpga_pipeline.py`)。
+> 集成测试默认使用 `designs/simple_alu`（耗时 <1s）；开源全特性基准电路为 `designs/picorv32_soc`
+> （真实开源 PicoRV32 RV32IM SoC，自带斐波那契 + 硬件乘除法 + 字节写 SRAM + 门控双定时器固件），
+> 同时支持单 FPGA (`orchestrator/pipeline.py`) 与多 FPGA 方案 B (`orchestrator/multi_fpga_pipeline.py`)。
 
 ## 发布流程
 

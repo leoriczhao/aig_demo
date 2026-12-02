@@ -95,7 +95,7 @@ class YosysRunner:
         script = template.replace("${READ_BLACKBOX_CMDS}", read_bb_cmds)
         script = script.replace("${EXTRACT_MEMORIES_CMDS}", extract_mem_cmds)
         script = script.replace("${WRITE_EMU_NETLIST_CMD}", write_emu_cmd)
-        script = script.replace("${DUT_FILE}", str(dut_file.absolute()))
+        script = script.replace("${DUT_FILE}", f"-I{dut_file.parent.resolve()} {dut_file.resolve()}")
         script = script.replace("${TOP_MODULE}", top_module)
         script = script.replace("${OUTPUT_NETLIST}", str(output_netlist.absolute()))
         script = script.replace("${OUTPUT_AIG}", str(output_aig.absolute()))

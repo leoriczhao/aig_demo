@@ -300,33 +300,33 @@ Stage 2 不再对 AIG 做物理切分，直接消费 `elab` 产出的 `signal_ma
 | **M4：Trace 解包与分流器** | [trace_splitter.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/trace_splitter.py) | 支持 `post_settle`（0 偏移）与 `pre_edge`（Shadow FF `-1 tick` 对齐），拆分 `sparse_fpga_k.trace` 与 `global_pi_bb_win_m.fvpi` |
 | **M5：Stage 1 分片复原器** | [replay_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/state_replay/src/replay_main.cpp) | 新增 `--clock-cuts`（并入 Phase 1 与 2-Pass 锁定）及 `--fvstate-dir` / `--fpga-id`（每窗口直出 `.fvstate`） |
 | **M6：Stage 2 模块 AIG 引擎** | [word_aig_simulator.hpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/include/word_aig_simulator.hpp)、[multi_fpga_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/src/multi_fpga_main.cpp) | `build/multi_fpga_completion`：实例端口依赖图 + Tarjan SCC 拓扑 + 64-bit 字并行不动点收敛 + `--modules`/`--signals` 过滤 + 窗口跳变去重 VCD 拼接 |
-| **端到端编排与通用基准 SoC** | [multi_fpga_pipeline.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/multi_fpga_pipeline.py)、[rv32_soc.v](file:///home/leoric/code/aig_demo/fullvision_demo/designs/rv32_soc/rv32_soc.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
+| **端到端编排与开源基准 SoC** | [multi_fpga_pipeline.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/multi_fpga_pipeline.py)、[picorv32_soc.v](file:///home/leoric/code/aig_demo/fullvision_demo/designs/picorv32_soc/picorv32_soc.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
 
 ### 5.3 验证矩阵与复现命令
 
-基于通用模块化 RV32I SoC（`designs/rv32_soc`，6,585 门 / 740 DFF bits / 8 模块实例，内置真实斐波那契 + SRAM 读写 + 门控双定时器固件 `mmio_sum == 88`）已通过以下全量 0 mismatch 校验：
+基于真实开源 **PicoRV32 (RV32IM)** 模块化 SoC（`designs/picorv32_soc`，包含完整 `picorv32` + 硬件乘除法器 `pcpi_mul`/`pcpi_div` + `soc_bus` + 双门控时钟定时器 `u_timer0`/`u_timer1` + 2R1W `cpuregs`/IMEM/字节写使能 DMEM 三组自动抽取 `emu_mem_multi` 黑盒，总计 7 个 Elab 模块 AIG / **45,658** AND 门 / **1,664** DFF bits / **13,293** 综合单元，内置斐波那契 + `MUL`/`DIV`/`REM` + `SB`/`LW` + 门控双定时器固件 `mmio_result == 0x0000D04B`）已通过以下全量 0 mismatch 校验：
 
-1. **多 FPGA 2 片（`post_settle` + `is_clock_cut` 兜底）**：同时覆盖 32-bit `u_cpu.pc` 跨片打散、CPU↔Bus 单拍多跳折返与双向组合握手 SCC、跨片门控时钟 `clk_timer -> u_timer1`、`u_timer0`/`u_timer1` 多实例化及跨片 IMEM/DMEM 黑盒，134 信号 × 533 拍 = **71,422 checks，0 mismatch**（Stage 2 仅 `15.7 ms`）；
-2. **Pre-Edge Shadow FF 对齐（`--cut-sample-phase pre_edge`）**：`-1 tick` 左移对齐复原，**71,422 checks，0 mismatch**；
-3. **时钟门控锥复制（`--replicate-clocks`）**：自动复制跨片门控逻辑门，**71,422 checks，0 mismatch**；
-4. **单 FPGA 两阶段严格回归（`pipeline.py --strict`）**：135 信号 × 533 拍，**0 differences**。
+1. **多 FPGA 2 片（`post_settle` + `is_clock_cut` 兜底）**：跨片拆分 `u_cpu.reg_pc[15:0]`/`[31:16]`、`pcpi_mul` vs `pcpi_div`、`u_bus`（CPU↔Bus 多跳折返与双向组合 SCC）、跨片门控时钟 `clk_timer -> u_timer1`、`cpuregs`/`imem` vs `dmem` 黑盒（共 286 条 canonical cuts），257 层次化信号 × 2,615 拍 = **634,415 known 2-state checks，0 mismatch**（Stage 1：`190.9 ms` / `165.9 ms`；Stage 2：`28.9 ms`）；
+2. **Pre-Edge Shadow FF 对齐（`--cut-sample-phase pre_edge`）**：`-1 tick` 左移对齐复原，**634,415 checks，0 mismatch**（Stage 2：`28.1 ms`）；
+3. **时钟门控锥复制（`--replicate-clocks`）**：自动复制跨片门控逻辑门，**634,415 checks，0 mismatch**（Stage 2：`30.4 ms`）；
+4. **单 FPGA 两阶段严格回归（`pipeline.py --strict`）**：225 有效信号 × 2,615 拍 = **558,775 known 2-state checks，0 differences**（Stage 1：`77.0 ms`）。
 
 ```bash
 cd fullvision_demo
 
 # 多 FPGA 方案 B 验证 (可附加 --cut-sample-phase pre_edge 或 --replicate-clocks)
 python3 orchestrator/multi_fpga_pipeline.py \
-    --dut designs/rv32_soc/rv32_soc.v \
-    --testbench designs/rv32_soc/testbench.v \
-    --top rv32_soc \
-    --output-dir output/rv32_soc_multi_fpga \
+    --dut designs/picorv32_soc/picorv32_soc.v \
+    --testbench designs/picorv32_soc/testbench.v \
+    --top picorv32_soc \
+    --output-dir output/picorv32_soc_multi_fpga \
     --num-fpgas 2 \
-    --partition-spec designs/rv32_soc/partition.spec \
+    --partition-spec designs/picorv32_soc/partition.spec \
     --extract-memories \
     --framework-src emu_framework/mem/emu_mem_sync.v \
     --framework-src emu_framework/mem/emu_mem_multi.v \
     --tick-period 5000 \
-    --checkpoint-interval 32
+    --checkpoint-interval 64
 
 # 单 FPGA 两阶段严格验证
 python3 orchestrator/pipeline.py \
@@ -334,6 +334,6 @@ python3 orchestrator/pipeline.py \
     --framework-src emu_framework/mem/emu_mem_sync.v \
     --framework-src emu_framework/mem/emu_mem_multi.v \
     --tick-period 5000 \
-    --checkpoint-interval 32 \
+    --checkpoint-interval 64 \
     --strict
 ```

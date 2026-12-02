@@ -236,6 +236,7 @@ class FullVisionPipeline:
             self.config.iverilog_path,
             "-o", str(vvp_file),
             "-g2012",
+            "-I", str(self.config.dut_file.parent.resolve()),
             f'-DGOLDEN_VCD_FILE="{self.config.golden_vcd}"',
             "-DGOLDEN_VCD",
             str(testbench),
@@ -492,7 +493,8 @@ class FullVisionPipeline:
         comparator = VCDComparator()
         diff_count = comparator.compare(
             self.config.golden_vcd,
-            self.config.completed_vcd
+            self.config.completed_vcd,
+            mapping_json=self.config.mapping_file if self.config.mapping_file.exists() else None,
         )
 
         if diff_count == 0:
@@ -554,9 +556,9 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="FullVision Demo Pipeline")
-    parser.add_argument("--dut", help="RTL DUT file (default: designs/rv32_soc/rv32_soc.v)")
-    parser.add_argument("--testbench", help="Testbench file (default: designs/rv32_soc/testbench.v)")
-    parser.add_argument("--top", default="rv32_soc", help="Top module name")
+    parser.add_argument("--dut", help="RTL DUT file (default: designs/picorv32_soc/picorv32_soc.v)")
+    parser.add_argument("--testbench", help="Testbench file (default: designs/picorv32_soc/testbench.v)")
+    parser.add_argument("--top", default="picorv32_soc", help="Top module name")
     parser.add_argument("--output-dir", help="Output directory (default: output)")
     parser.add_argument("--stop-after",
                         choices=["synthesis", "signals", "rtl_sim", "gtech_sim", "replay", "completion", "verify"],
@@ -585,8 +587,8 @@ def main():
     args = parser.parse_args()
 
     # 默认路径 (转为绝对路径: 仿真在output_dir下运行, 相对路径会错位)
-    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "designs" / "rv32_soc" / "rv32_soc.v"
-    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "designs" / "rv32_soc" / "testbench.v"
+    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "designs" / "picorv32_soc" / "picorv32_soc.v"
+    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "designs" / "picorv32_soc" / "testbench.v"
     output_dir = Path(args.output_dir).resolve() if args.output_dir else PROJECT_ROOT / "output"
     blackbox_stubs = [Path(p).resolve() for p in args.blackbox_stub]
     framework_sources = [Path(p).resolve() for p in args.framework_src]

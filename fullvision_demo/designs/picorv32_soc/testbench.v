@@ -1,28 +1,31 @@
-`timescale 1ps/1ps
+`timescale 1ns/1ps
 
 module testbench;
-    reg        clk;
-    reg        rst_n;
-    reg        ext_stall;
-    reg        timer_cg_en;
+    reg  clk;
+    reg  rst_n;
+    reg  ext_stall;
+    reg  timer_cg_en;
 
-    wire [31:0] pc_out;
-    wire [31:0] mmio_sum;
+    wire        trap;
+    wire [31:0] mmio_result;
     wire [31:0] mmio_sig;
+    wire        mmio_done;
 
-    rv32_soc dut (
+    picorv32_soc dut (
         .clk         (clk),
         .rst_n       (rst_n),
         .ext_stall   (ext_stall),
         .timer_cg_en (timer_cg_en),
-        .pc_out      (pc_out),
-        .mmio_sum    (mmio_sum),
-        .mmio_sig    (mmio_sig)
+        .trap        (trap),
+        .mmio_result (mmio_result),
+        .mmio_sig    (mmio_sig),
+        .mmio_done   (mmio_done)
     );
 
+    // 10ns clock period (half-period = 5ns = 5000ps)
     initial begin
         clk = 1'b0;
-        forever #5000 clk = ~clk;
+        forever #5 clk = ~clk;
     end
 
 `ifdef GOLDEN_VCD
@@ -51,14 +54,13 @@ module testbench;
         ext_stall   = 1'b0;
         timer_cg_en = 1'b0;
 
-        repeat (3) @(negedge clk);
+        repeat (4) @(negedge clk);
         rst_n <= 1'b1;
 
-        // Run ~260 CPU cycles (completes 2 full Fibonacci + SRAM readback + MMIO loops)
-        for (cycle = 0; cycle < 260; cycle = cycle + 1) begin
+        // PicoRV32 multi-cycle RV32IM (incl. 32-cycle MUL/DIV/REM) completes full program in ~1200 cycles
+        for (cycle = 0; cycle < 1300; cycle = cycle + 1) begin
             @(negedge clk);
-            // Exercise bus handshake backpressure & gated clock enable toggles (NBA to avoid negedge race)
-            ext_stall   <= (cycle % 11 == 5);
+            ext_stall   <= (cycle % 17 == 9);
             timer_cg_en <= (cycle % 4 != 0);
         end
 
@@ -66,12 +68,12 @@ module testbench;
         ext_stall   <= 1'b0;
         timer_cg_en <= 1'b0;
         repeat (2) @(negedge clk);
-        #1;
+        #0.001;
 
-        $display("[RV32_SOC] Done: pc=0x%08x mmio_sum=%0d (expected 88) mmio_sig=0x%08x",
-                 pc_out, mmio_sum, mmio_sig);
-        if (mmio_sum !== 32'd88) begin
-            $display("[RV32_SOC] ERROR: Fibonacci sum mismatch! got=%0d expected=88", mmio_sum);
+        $display("[PICORV32_SOC] Done: trap=%0b done=%0b mmio_result=0x%08x (expected 0x0000d04b) mmio_sig=0x%08x",
+                 trap, mmio_done, mmio_result, mmio_sig);
+        if (trap !== 1'b0 || mmio_done !== 1'b1 || mmio_result !== 32'h0000_D04B) begin
+            $display("[PICORV32_SOC] ERROR: RV32IM firmware check failed!");
             $fatal;
         end
 
