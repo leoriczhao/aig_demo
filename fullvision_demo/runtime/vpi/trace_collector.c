@@ -27,7 +27,7 @@
 #include <vpi_user.h>
 
 /* 配置 */
-#define MAX_SIGNALS 2048
+#define MAX_SIGNALS 32768
 #define MAX_NAME_LEN 512
 #define MAX_CLOCKS 64
 

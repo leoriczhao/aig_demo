@@ -457,6 +457,8 @@ struct EmitElabModuleAigsPass : public Pass
         dict<SigBit, int> aig_map;
         aig_map[State::S0] = 0;
         aig_map[State::S1] = 1;
+        aig_map[State::Sx] = 0;
+        aig_map[State::Sz] = 0;
 
         int next_var = 1;
         std::vector<int> pi_lits;

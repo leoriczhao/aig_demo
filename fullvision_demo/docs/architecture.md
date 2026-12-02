@@ -71,5 +71,5 @@ RTL (.v)
 | `state_replay/` | Stage 1 通用 Verilator 多线程复原驱动 `replay_main.cpp` 与 `runner.py`（支持单 FPGA 文本输出及多 FPGA `--clock-cuts` / `.fvstate` 输出） |
 | `waveform_completion/` | C++17 Stage 2 引擎：`waveform_completion`（单 FPGA mockturtle）与 `multi_fpga_completion`（多 FPGA 64-bit 字并行模块 AIG + Tarjan SCC） |
 | `orchestrator/` | `pipeline.py`（单 FPGA）、`multi_fpga_pipeline.py`（多 FPGA）、`trace_splitter.py`（Trace 解包与 `pre_edge`/`post_settle` 对齐）、`verify.py`（层次化 VCD 校验） |
-| `designs/` | 验证用例：`simple_alu`、`mini_cpu`、`auto_mem_demo`、`hier_dual_core`、`multi_clock_demo`、`multi_port_mem_ip_demo`、`multi_fpga_stress` |
+| `designs/` | 验证用例：`simple_alu`（CI 极速冒烟）与 `rv32_soc`（通用模块化 RV32I SoC 全特性基准，覆盖单/多 FPGA） |
 | `tests/` & `scripts/` | 单元测试、构建脚本 `build_all.sh`、CI 集成脚本 `ci_integration.sh` 与打包脚本 `package.sh` |

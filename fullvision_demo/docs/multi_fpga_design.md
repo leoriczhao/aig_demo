@@ -300,31 +300,40 @@ Stage 2 不再对 AIG 做物理切分，直接消费 `elab` 产出的 `signal_ma
 | **M4：Trace 解包与分流器** | [trace_splitter.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/trace_splitter.py) | 支持 `post_settle`（0 偏移）与 `pre_edge`（Shadow FF `-1 tick` 对齐），拆分 `sparse_fpga_k.trace` 与 `global_pi_bb_win_m.fvpi` |
 | **M5：Stage 1 分片复原器** | [replay_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/state_replay/src/replay_main.cpp) | 新增 `--clock-cuts`（并入 Phase 1 与 2-Pass 锁定）及 `--fvstate-dir` / `--fpga-id`（每窗口直出 `.fvstate`） |
 | **M6：Stage 2 模块 AIG 引擎** | [word_aig_simulator.hpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/include/word_aig_simulator.hpp)、[multi_fpga_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/src/multi_fpga_main.cpp) | `build/multi_fpga_completion`：实例端口依赖图 + Tarjan SCC 拓扑 + 64-bit 字并行不动点收敛 + `--modules`/`--signals` 过滤 + 窗口跳变去重 VCD 拼接 |
-| **端到端编排与压测设计** | [multi_fpga_pipeline.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/multi_fpga_pipeline.py)、[multi_fpga_stress.v](file:///home/leoric/code/aig_demo/fullvision_demo/designs/multi_fpga_stress/multi_fpga_stress.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
+| **端到端编排与通用基准 SoC** | [multi_fpga_pipeline.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/multi_fpga_pipeline.py)、[rv32_soc.v](file:///home/leoric/code/aig_demo/fullvision_demo/designs/rv32_soc/rv32_soc.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
 
 ### 5.3 验证矩阵与复现命令
 
-已通过 Golden VCD 0 mismatch 验证的核心场景：
+基于通用模块化 RV32I SoC（`designs/rv32_soc`，6,585 门 / 740 DFF bits / 8 模块实例，内置真实斐波那契 + SRAM 读写 + 门控双定时器固件 `mmio_sum == 88`）已通过以下全量 0 mismatch 校验：
 
-1. **双核多实例均衡切分（`hier_dual_core`，2 FPGA）**：48 信号 × 313 拍 = 15,024 checks，0 mismatch；
-2. **综合压测（`multi_fpga_stress`，2 FPGA，`post_settle` + `is_clock_cut` 兜底）**：同时覆盖同参数双实例化、32-bit 寄存器跨片打散、单拍 2 跳折返 `FPGA0->FPGA1->FPGA0`、跨片门控时钟、兄弟模块双向组合握手 SCC 及跨片 SRAM 黑盒，65 信号 × 325 拍 = 21,125 checks，0 mismatch；
-3. **Pre-Edge Shadow FF 对齐（`--cut-sample-phase pre_edge`）**：`-1 tick` 左移对齐复原，21,125 checks，0 mismatch；
-4. **时钟门控锥复制（`--replicate-clocks`）**：自动复制跨片门控逻辑门，21,125 checks，0 mismatch；
-5. **按需模块过滤（`--modules u_req`）**：仅输出目标模块 6 信号，1,950 checks，0 mismatch；
-6. **4-FPGA 均衡切分（`--num-fpgas 4`，含 0-DFF 纯组合分片）**：21,125 checks，0 mismatch。
+1. **多 FPGA 2 片（`post_settle` + `is_clock_cut` 兜底）**：同时覆盖 32-bit `u_cpu.pc` 跨片打散、CPU↔Bus 单拍多跳折返与双向组合握手 SCC、跨片门控时钟 `clk_timer -> u_timer1`、`u_timer0`/`u_timer1` 多实例化及跨片 IMEM/DMEM 黑盒，134 信号 × 533 拍 = **71,422 checks，0 mismatch**（Stage 2 仅 `15.7 ms`）；
+2. **Pre-Edge Shadow FF 对齐（`--cut-sample-phase pre_edge`）**：`-1 tick` 左移对齐复原，**71,422 checks，0 mismatch**；
+3. **时钟门控锥复制（`--replicate-clocks`）**：自动复制跨片门控逻辑门，**71,422 checks，0 mismatch**；
+4. **单 FPGA 两阶段严格回归（`pipeline.py --strict`）**：135 信号 × 533 拍，**0 differences**。
 
 ```bash
 cd fullvision_demo
+
+# 多 FPGA 方案 B 验证 (可附加 --cut-sample-phase pre_edge 或 --replicate-clocks)
 python3 orchestrator/multi_fpga_pipeline.py \
-    --dut designs/multi_fpga_stress/multi_fpga_stress.v \
-    --testbench designs/multi_fpga_stress/testbench.v \
-    --top multi_fpga_stress \
-    --output-dir output/multi_fpga_stress_demo \
+    --dut designs/rv32_soc/rv32_soc.v \
+    --testbench designs/rv32_soc/testbench.v \
+    --top rv32_soc \
+    --output-dir output/rv32_soc_multi_fpga \
     --num-fpgas 2 \
-    --partition-spec designs/multi_fpga_stress/partition.spec \
+    --partition-spec designs/rv32_soc/partition.spec \
     --extract-memories \
     --framework-src emu_framework/mem/emu_mem_sync.v \
     --framework-src emu_framework/mem/emu_mem_multi.v \
     --tick-period 5000 \
     --checkpoint-interval 32
+
+# 单 FPGA 两阶段严格验证
+python3 orchestrator/pipeline.py \
+    --extract-memories \
+    --framework-src emu_framework/mem/emu_mem_sync.v \
+    --framework-src emu_framework/mem/emu_mem_multi.v \
+    --tick-period 5000 \
+    --checkpoint-interval 32 \
+    --strict
 ```

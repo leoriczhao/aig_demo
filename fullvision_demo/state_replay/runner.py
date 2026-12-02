@@ -53,7 +53,7 @@ class StateReplayRunner:
             "--top-module", top_module,
             "-Mdir", str(build_dir),
             "-o", str(binary),
-            "-CFLAGS", "-O2 -std=c++17",
+            "-CFLAGS", "-std=c++17",
             "-LDFLAGS", "-pthread",
             str(netlist_file.resolve()),
             str(REPLAY_MAIN_CPP),

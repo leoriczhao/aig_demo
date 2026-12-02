@@ -554,9 +554,9 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="FullVision Demo Pipeline")
-    parser.add_argument("--dut", help="RTL DUT file (default: designs/mini_cpu/mini_cpu.v)")
-    parser.add_argument("--testbench", help="Testbench file (default: designs/mini_cpu/testbench.v)")
-    parser.add_argument("--top", default="mini_cpu", help="Top module name")
+    parser.add_argument("--dut", help="RTL DUT file (default: designs/rv32_soc/rv32_soc.v)")
+    parser.add_argument("--testbench", help="Testbench file (default: designs/rv32_soc/testbench.v)")
+    parser.add_argument("--top", default="rv32_soc", help="Top module name")
     parser.add_argument("--output-dir", help="Output directory (default: output)")
     parser.add_argument("--stop-after",
                         choices=["synthesis", "signals", "rtl_sim", "gtech_sim", "replay", "completion", "verify"],
@@ -585,8 +585,8 @@ def main():
     args = parser.parse_args()
 
     # 默认路径 (转为绝对路径: 仿真在output_dir下运行, 相对路径会错位)
-    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "designs" / "mini_cpu" / "mini_cpu.v"
-    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "designs" / "mini_cpu" / "testbench.v"
+    dut_file = Path(args.dut).resolve() if args.dut else PROJECT_ROOT / "designs" / "rv32_soc" / "rv32_soc.v"
+    testbench_file = Path(args.testbench).resolve() if args.testbench else PROJECT_ROOT / "designs" / "rv32_soc" / "testbench.v"
     output_dir = Path(args.output_dir).resolve() if args.output_dir else PROJECT_ROOT / "output"
     blackbox_stubs = [Path(p).resolve() for p in args.blackbox_stub]
     framework_sources = [Path(p).resolve() for p in args.framework_src]
