@@ -1,0 +1,41 @@
+# Build directories
+build/
+cmake-build-*/
+
+# Cache files
+.cache/
+*.pyc
+__pycache__/
+
+# IDE
+.idea/
+.vscode/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+cmake_install.cmake
+
+# Dependencies
+build/_deps/
+fullvision_demo/build/_deps/
+mockturtle/
+
+# Generated files
+*.o
+*.a
+*.so
+*.d
+*.vpi
+*.vvp
+# 注: waveform_completion 可执行文件输出在 fullvision_demo/build/ (已被 build/ 忽略);
+# 不要直接写 "waveform_completion", 那会把同名的源码目录也忽略掉
+
+# Output directories
+output/
+fullvision_demo/output/
+fullvision_demo/ci_output/
+fullvision_demo/dist/
+
+# Submodules (if any)
