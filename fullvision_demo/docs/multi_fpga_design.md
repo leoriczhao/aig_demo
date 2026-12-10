@@ -9,7 +9,7 @@
 
 ### 1.1 真实编译流特征与核心洞察
 
-在单 FPGA 版本的 [fullvision_demo](file:///home/leoric/code/aig_demo/fullvision_demo/compiler/synthesis.ys) 中，综合、AIG 构建与 RTL 信号映射都在同一 Yosys 进程中完成。而在真实多 FPGA Emulator 编译流中，有三个决定性的工程环节：
+在单 FPGA 版本的 [fullvision_demo](../compiler/synthesis.ys) 中，综合、AIG 构建与 RTL 信号映射都在同一 Yosys 进程中完成。而在真实多 FPGA Emulator 编译流中，有三个决定性的工程环节：
 
 1. **前端 `elab` 按模块产出布尔函数 AIG 与 `signal_map.json`**：
    - 每个模块实例对应一个 `NetlistAigContext`，独立写出 `<module>.aiger` 并在 `signal_map.json` 中记录该模块的 `hier_path`、`aig_stats` 与信号映射；
@@ -104,7 +104,7 @@ flowchart TD
 | 类别 | 判定条件 | 处理策略 |
 |---|---|---|
 | **1. 全局顶层 PI** | 顶层输入端口（含主时钟、外部复位）扇出至多片 | 广播为各消费片的本地 PI，不视为跨片切口；硬件/仿真全局只采 1 份，离线分发到各片 trace |
-| **2. 普通跨片数据切口** | DFF `Q` 或组合门 `Y` 在 `FPGA_src`、消费端在 `FPGA_dst` (`src != dst`) | 复用 [CutBlackboxesPass](file:///home/leoric/code/aig_demo/fullvision_demo/compiler/yosys_plugin/signal_mapper.cc#L1023-L1129) 范式：目的片提升为顶层 Pseudo-PI `__fv_cut_in_<cut_id>`；源片在驱动线加 `(* keep *)` 锚点防止 `opt_clean` 误删驱动锥 |
+| **2. 普通跨片数据切口** | DFF `Q` 或组合门 `Y` 在 `FPGA_src`、消费端在 `FPGA_dst` (`src != dst`) | 复用 [CutBlackboxesPass](../compiler/yosys_plugin/signal_mapper.cc#L1023-L1129) 范式：目的片提升为顶层 Pseudo-PI `__fv_cut_in_<cut_id>`；源片在驱动线加 `(* keep *)` 锚点防止 `opt_clean` 误删驱动锥 |
 | **3. 黑盒 / Memory 输出** | `emu_mem_*` 或用户黑盒实例归属单片 `FPGA_m`，其输出扇出至其他片 | 复用同一 `probe_path` 或视作来自 `FPGA_m` 的切口，避免重复布线采样 |
 | **4. 跨片时钟 / 异步复位切口** | 跨片连线在目的片进入任一 DFF 的 `C`（时钟）或 `R/S`（异步复置位）脚 | **高危边界**：编译期优先由 Partitioner 复制时钟/门控逻辑到各消费片；若无法复制，静态标注 `is_clock_cut` / `is_arst_cut` 供 Stage 1 特殊调度（见 3.3 节） |
 | **5. 逻辑复制门（Replication）** | Partitioner 为减小切口将同一组合门或 DFF 复制到多片 | 不产生跨片切口；若是复制 DFF，在 `reg_placement_map` 中确定性选最小 `fpga_id` 为唯一 canonical copy |
@@ -149,12 +149,12 @@ Stage 2 不再对 AIG 做物理切分，直接消费 `elab` 产出的 `signal_ma
                                                     └────────────────────────► Reg_C(D) [FPGA1]
 ```
 
-定义每个全局采样 tick $f$ 记录的是**该拍时钟沿生效、且所有跨片跳数（$H$ 跳）完全收敛后的稳态值** $S(f)$（对应仿真中 [trace_collector.c](file:///home/leoric/code/aig_demo/fullvision_demo/runtime/vpi/trace_collector.c#L236-L281) 的 `cbReadOnlySynch`）：
+定义每个全局采样 tick $f$ 记录的是**该拍时钟沿生效、且所有跨片跳数（$H$ 跳）完全收敛后的稳态值** $S(f)$（对应仿真中 [trace_collector.c](../runtime/vpi/trace_collector.c#L236-L281) 的 `cbReadOnlySynch`）：
 
 1. **tick $f-1$ 结束时（两片各自稳定）**：
    - `FPGA0` 内 `Reg_A` 为 $Q_A(f-1)$，切口输入 `__fv_cut_in_10` 保持 $\text{cut}_{10}(f-1)$，`comb2` 已稳定为 $D_B(f-1) = \text{comb}_2(\text{cut}_{10}(f-1), Q_A(f-1))$；
    - `FPGA1` 内切口输入 `__fv_cut_in_01` 保持 $\text{cut}_{01}(f-1)$，`comb1` 已稳定为 $D_C(f-1)$。
-2. **tick $f$ 到来时（两片完全独立并行执行 [replay_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/state_replay/src/replay_main.cpp#L742-L785) 两相注入）**：
+2. **tick $f$ 到来时（两片完全独立并行执行 [replay_main.cpp](../state_replay/src/replay_main.cpp#L742-L785) 两相注入）**：
    - **Phase 1（仅翻转时钟 + `dut->eval()`）**：`FPGA0` 的 `Reg_B` 锁存 $D_B(f-1)$；`FPGA1` 的 `Reg_C` 锁存 $D_C(f-1)$ —— 与原单片 DUT 完全等价；
    - **Phase 2（注入 tick $f$ 的非时钟 PI + `__fv_bb_*` + `__fv_cut_in_*` + `dut->eval()`）**：`FPGA0` 注入已采集的 $\text{cut}_{10}(f)$ 使 `comb2` 稳定到 $D_B(f)$；`FPGA1` 注入 $\text{cut}_{01}(f)$ 使 `comb1` 稳定到 $D_C(f)$，为 tick $f+1$ 做好准备。
 
@@ -182,7 +182,7 @@ Stage 2 不再对 AIG 做物理切分，直接消费 `elab` 产出的 `signal_ma
 2. **异步复位切口（`arst`）**：
    - 在 Phase 1 保持上一拍值、Phase 2 更新新值：同步于沿的 `assert`（Phase 2 立即拉复位）与 `deassert`（Phase 1 仍在复位态、Phase 2 释放）均与 RTL 语义一致；非时钟沿 tick（`any_clk_changed == false`）的异步复位变化在单次 `eval()` 中即时生效。
 3. **2-Pass Checkpoint 锁定与统一 Tick 网格**：
-   - [replay_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/state_replay/src/replay_main.cpp#L667-L713) 的 2-Pass Latch Lock 在引入 `__fv_cut_in_*` 后继续成立：Pass 1 注入 checkpoint 时刻全部 PI/切口/本地 Latch 并 `eval()` 同步所有 `__Vtrigprevexpr`，Pass 2 回写本地 Latch 并 `eval()` 稳定所有多跳组合锥；
+   - [replay_main.cpp](../state_replay/src/replay_main.cpp#L667-L713) 的 2-Pass Latch Lock 在引入 `__fv_cut_in_*` 后继续成立：Pass 1 注入 checkpoint 时刻全部 PI/切口/本地 Latch 并 `eval()` 同步所有 `__Vtrigprevexpr`，Pass 2 回写本地 Latch 并 `eval()` 稳定所有多跳组合锥；
    - **所有 FPGA 必须对齐同一全局 Tick 时间轴**（统一多时钟事件集合或统一 `tick_period`），不允许各片各自按局部时钟独立打时间戳。
 
 ---
@@ -295,12 +295,12 @@ Stage 2 不再对 AIG 做物理切分，直接消费 `elab` 产出的 `signal_ma
 
 | 模块 | 实现文件 | 核心实现要点 |
 |---|---|---|
-| **M1 + M3：Yosys 多 FPGA Pass** | [multi_fpga_passes.cc](file:///home/leoric/code/aig_demo/fullvision_demo/compiler/yosys_plugin/multi_fpga_passes.cc) | `emit_elab_module_aigs`（多实例克隆防覆盖、打 `(* fv_reg_id *)`、输出 `<hier>.aag` 与 `signal_map.json`）+ `partition_split`（`-spec` / 均衡切分、canonical 去重与反相归一化、`-replicate_clocks`、`is_clock_cut` 静态检测） |
-| **共享 64 拍转置二进制格式** | [fvstate.hpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/include/fvstate.hpp) | `FVST` v1：Header + 信号符号表 + `timestamps[F]` + 64 拍分块转置位图 `words[ceil(F/64) * num_bits]`（每字第 `t` 位对应块内第 `t` 拍），供 Stage 1 `.fvstate` 与 `.fvpi` 共用 |
-| **M4：Trace 解包与分流器** | [trace_splitter.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/trace_splitter.py) | 支持 `post_settle`（0 偏移）与 `pre_edge`（Shadow FF `-1 tick` 对齐），拆分 `sparse_fpga_k.trace` 与 `global_pi_bb_win_m.fvpi` |
-| **M5：Stage 1 分片复原器** | [replay_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/state_replay/src/replay_main.cpp) | 新增 `--clock-cuts`（并入 Phase 1 与 2-Pass 锁定）及 `--fvstate-dir` / `--fpga-id`（每窗口直出 `.fvstate`） |
-| **M6：Stage 2 模块 AIG 引擎** | [word_aig_simulator.hpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/include/word_aig_simulator.hpp)、[multi_fpga_main.cpp](file:///home/leoric/code/aig_demo/fullvision_demo/waveform_completion/src/multi_fpga_main.cpp) | `build/multi_fpga_completion`：实例端口依赖图 + Tarjan SCC 拓扑 + 64-bit 字并行不动点收敛 + `--modules`/`--signals` 过滤 + 窗口跳变去重 VCD 拼接 |
-| **端到端编排与开源基准 SoC** | [multi_fpga_pipeline.py](file:///home/leoric/code/aig_demo/fullvision_demo/orchestrator/multi_fpga_pipeline.py)、[picorv32_soc.v](file:///home/leoric/code/aig_demo/fullvision_demo/designs/picorv32_soc/picorv32_soc.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
+| **M1 + M3：Yosys 多 FPGA Pass** | [multi_fpga_passes.cc](../compiler/yosys_plugin/multi_fpga_passes.cc) | `emit_elab_module_aigs`（多实例克隆防覆盖、打 `(* fv_reg_id *)`、输出 `<hier>.aag` 与 `signal_map.json`）+ `partition_split`（`-spec` / 均衡切分、canonical 去重与反相归一化、`-replicate_clocks`、`is_clock_cut` 静态检测） |
+| **共享 64 拍转置二进制格式** | [fvstate.hpp](../waveform_completion/include/fvstate.hpp) | `FVST` v1：Header + 信号符号表 + `timestamps[F]` + 64 拍分块转置位图 `words[ceil(F/64) * num_bits]`（每字第 `t` 位对应块内第 `t` 拍），供 Stage 1 `.fvstate` 与 `.fvpi` 共用 |
+| **M4：Trace 解包与分流器** | [trace_splitter.py](../orchestrator/trace_splitter.py) | 支持 `post_settle`（0 偏移）与 `pre_edge`（Shadow FF `-1 tick` 对齐），拆分 `sparse_fpga_k.trace` 与 `global_pi_bb_win_m.fvpi` |
+| **M5：Stage 1 分片复原器** | [replay_main.cpp](../state_replay/src/replay_main.cpp) | 新增 `--clock-cuts`（并入 Phase 1 与 2-Pass 锁定）及 `--fvstate-dir` / `--fpga-id`（每窗口直出 `.fvstate`） |
+| **M6：Stage 2 模块 AIG 引擎** | [word_aig_simulator.hpp](../waveform_completion/include/word_aig_simulator.hpp)、[multi_fpga_main.cpp](../waveform_completion/src/multi_fpga_main.cpp) | `build/multi_fpga_completion`：实例端口依赖图 + Tarjan SCC 拓扑 + 64-bit 字并行不动点收敛 + `--modules`/`--signals` 过滤 + 窗口跳变去重 VCD 拼接 |
+| **端到端编排与开源基准 SoC** | [multi_fpga_pipeline.py](../orchestrator/multi_fpga_pipeline.py)、[picorv32_soc.v](../designs/picorv32_soc/picorv32_soc.v) | 一键驱动 7 步多 FPGA 流水线并执行全信号 Golden VCD 严格校验 |
 
 ### 5.3 验证矩阵与复现命令
 

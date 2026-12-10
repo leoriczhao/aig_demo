@@ -56,7 +56,7 @@ RTL (.v)
 }
 ```
 
-多 FPGA 模块级 `signal_map.json`、`cut_table.json`、`reg_placement_map.json` 与二进制 `.fvstate` 契约见 [multi_fpga_design.md](multi_fpga_design.md)。
+多 FPGA 模块级 `signal_map.json`、`cut_table.json`、`reg_placement_map.json` 与二进制 `.fvstate` 契约见 [multi_fpga_design.md](multi_fpga_design.md)；算法复杂度建模与千万/亿门级瓶颈外推分析见 [complexity_analysis.md](complexity_analysis.md)。
 
 ---
 
